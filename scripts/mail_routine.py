@@ -914,13 +914,22 @@ def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
     while len(entries) > PENDING_MAX:
         entries.sort(key=lambda e: str(e.get("queued_at") or ""))
         old = entries.pop(0)
-        posted_ok = False
+        posted_ok, reason = False, None
         if post_fn is not None:
-            _, perr = post_fn([dict(old.get("msg") or _msg_from_entry(old))])
-            posted_ok = perr is None
+            res, perr = post_fn([dict(old.get("msg") or _msg_from_entry(old))])
+            if perr is None:
+                # N13: el descarte del tope solo es 'posteados' si el
+                # servidor confirma el mensaje (created/updated/unchanged)
+                posted_ok, _act, reason = _post_check(res, old.get("message_id"))
+            else:
+                reason = f"post falló: {perr}"
         if cap_stats is not None:
             cap_stats["posteados" if posted_ok else "perdidas"].append(
                 old.get("message_id"))
+            # N13: el motivo explícito solo si el llamador pasa 'motivos'
+            if not posted_ok and isinstance(cap_stats.get("motivos"), list):
+                cap_stats["motivos"].append(
+                    f"{old.get('message_id')}: {reason or 'sin motivo'}")
     return entries
 
 
@@ -1025,15 +1034,19 @@ def _timeout_pass(entries, now, post_fn):
     (N8: el TTL nunca borra entradas en silencio).
 
     Entradas con más de PENDING_LLM_TIMEOUT (6 h) se postean tal cual:
-      · post OK → salen de la cola (posteados).
+      · el servidor confirma (created/updated/unchanged) → salen de la cola
+        (posteados).
       · post falla y < 24 h → se mantienen para reintento (fallidos).
       · post falla y > 24 h → 'perdidos': se CUENTAN y se mantienen en la
         cola (rc≠0 en cada run hasta resolverlos); nunca se borran en
         silencio.
+      · el servidor responde skipped/rejected o sin resultado para el
+        mensaje (N13) → 'no_aplicados' (mid, motivo): se mantienen y se
+        cuentan con su motivo; no se borran creyendo que se aplicó.
     Basura (no dict, sin message_id) → perdida contada y fuera: no se puede
     postear ni emparejar. queued_at ilegible → edad infinita: se intenta
     postear ya."""
-    posted, failed, lost, rest = [], [], [], []
+    posted, failed, lost, blocked, rest = [], [], [], [], []
     for e in entries:
         if not isinstance(e, dict) or not e.get("message_id"):
             lost.append(e.get("message_id") if isinstance(e, dict) else None)
@@ -1044,28 +1057,35 @@ def _timeout_pass(entries, now, post_fn):
             rest.append(e)
             continue
         _res, perr = post_fn([dict(e.get("msg") or _msg_from_entry(e))])
-        if not perr:
-            posted.append(e["message_id"])
-        elif age > PENDING_TTL:
-            lost.append(e["message_id"])
+        if perr:
+            if age > PENDING_TTL:
+                lost.append(e["message_id"])
+            else:
+                failed.append(e["message_id"])
             rest.append(e)
         else:
-            failed.append(e["message_id"])
-            rest.append(e)
-    return posted, failed, lost, rest
+            ok, _act, reason = _post_check(_res, e["message_id"])
+            if ok:
+                posted.append(e["message_id"])
+            else:
+                blocked.append((e["message_id"], reason))
+                rest.append(e)
+    return posted, failed, lost, blocked, rest
 
 
 def _reeval_pass(entries, post_fn):
-    """(posteados, fallidos, resto) — N11: reevalúa el motivo al cargar la cola.
+    """(posteados, fallidos, resto, no_aplicados) — N11: reevalúa el motivo al cargar la cola.
     Las entradas que ya no cumplen el criterio de encolado (p. ej. se
     encolaron como falta_importe antes de las reglas de avisos o el parser
-    ya extrajo sus campos) se postean tal cual en ese mismo run y se sacan:
-    no hay que esperar 6 horas al timeout y no se pierden datos. Si el post
-    falla → la entrada se mantiene (se reintenta; el timeout de 6 h la
-    postea tal cual) y se cuenta como 'fallido'. Basura sin message_id se
-    deja al timeout.
+    ya extrajo sus campos) se postean tal cual en ese mismo run y
+    se sacan: no hay que esperar 6 horas al timeout y no se pierden datos.
+    Si el post falla → la entrada se mantiene (se reintenta; el timeout de
+    6 h la postea tal cual) y se cuenta como 'fallido'. N13: si el post va
+    bien pero el servidor no confirma (skipped/rejected/sin resultado), la
+    entrada se mantiene, cuenta como 'no_aplicada' con su motivo y el run da
+    rc≠0 — nunca sale en silencio. Basura sin message_id se deja al timeout.
     """
-    posted, failed, rest = [], [], []
+    posted, failed, rest, blocked = [], [], [], []
     for e in entries:
         if not isinstance(e, dict) or not e.get("message_id"):
             rest.append(e)
@@ -1075,12 +1095,17 @@ def _reeval_pass(entries, post_fn):
             rest.append(e)
             continue
         _res, perr = post_fn([dict(msg)])
-        if not perr:
-            posted.append(e["message_id"])
-        else:
+        if perr:
             failed.append(e["message_id"])
             rest.append(e)
-    return posted, failed, rest
+        else:
+            ok, _act, reason = _post_check(_res, e["message_id"])
+            if ok:
+                posted.append(e["message_id"])
+            else:
+                blocked.append((e["message_id"], reason))
+                rest.append(e)
+    return posted, failed, rest, blocked
 
 
 # ---------------------------------------------------------------- capa live
@@ -1187,6 +1212,23 @@ def post_batch(token, msgs):
     return None, "network_fail"
 
 
+def _post_check(res, mid):
+    """(ok, action, motivo) — N13: el servidor confirma por mensaje.
+
+    ok solo con 'created'/'updated'/'unchanged'. 'skipped'/'rejected' o una
+    respuesta sin resultado para mid → motivo explícito y la entrada de la
+    cola NO se borra: antes se daba por posteado con el transporte OK y los
+    datos de la propuesta se perdían en silencio."""
+    mid = str(mid)
+    for r in (res or {}).get("results") or []:
+        if str(r.get("message_id")) == mid:
+            act = r.get("action") or "?"
+            if act in ("created", "updated", "unchanged"):
+                return True, act, None
+            return False, act, f"{act}: {r.get('reason') or 'sin motivo'}"
+    return False, "?", "respuesta del servidor sin resultado para el mensaje"
+
+
 def run(account, folder, args, state, token, summary, qentries=None):
     acc = state["accounts"].setdefault(account, {})
     cursor = acc.get("last_uid")
@@ -1223,8 +1265,10 @@ def run(account, folder, args, state, token, summary, qentries=None):
             # → no se postea todavía; el LLM (Doveworker) propone esos campos
             reason = defer_reason(m) if qentries is not None else None
             if reason:
+                # N13: 'motivos' guarda por qué cada descarte del tope no se
+                # pudo confirmar por el servidor
                 cap = summary.setdefault(
-                    "cap", {"posteados": [], "perdidas": []})
+                    "cap", {"posteados": [], "perdidas": [], "motivos": []})
                 enqueue_pending(qentries, m, reason,
                                 _queued_text(raw, m.get("subject", "")),
                                 post_fn=lambda ms: post_batch(token, ms),
@@ -1261,12 +1305,35 @@ def _flush(msgs, token, summary):
             summary["reject_detail"].append(state_rej)
 
 
+def _post_queue(token, msg, mid):
+    """(ok, motivo) — N13: postea un mensaje de la cola y comprueba el
+    resultado por mensaje (no basta el transporte OK). Si el servidor
+    responde 'skipped' (el mensaje ya se procesó en un ingest anterior),
+    reintenta UNA vez con 'reprocess': true para rellenar huecos del pedido
+    ya creado — las reglas del servidor siguen: nulos no sobrescriben,
+    monotonía y piso de estados. 'rejected' u otros actions no se
+    reintentan."""
+    res, perr = post_batch(token, [dict(msg)])
+    if perr:
+        return False, f"post falló: {perr}"
+    ok, act, reason = _post_check(res, mid)
+    if ok or act != "skipped":
+        return ok, reason
+    res2, perr2 = post_batch(token, [dict(msg, reprocess=True)])
+    if perr2:
+        return False, f"reproceso falló: {perr2}"
+    ok2, _act2, reason2 = _post_check(res2, mid)
+    return ok2, reason2
+
+
 def _cmd_pending_apply(prop_path, pending_path, token):
     """--pending-apply FICHERO: propuesta LLM {message_id,total?,items?}.
     Valida con las mismas reglas que el ingest; si es coherente postea el
     mensaje completado y saca la entrada. Si no cuadra, la entrada se queda
     y suma intento; a los PENDING_MAX_TRIES intentos se postea tal cual
-    (nunca se pierde el correo)."""
+    (nunca se pierde el correo). N13: el post se confirma por mensaje —
+    'skipped' reintenta una vez con 'reprocess'; si el servidor no
+    confirma, la entrada se mantiene (con la propuesta guardada) y rc≠0."""
     try:
         prop = json.loads(Path(prop_path).read_text())
     except Exception as e:
@@ -1287,18 +1354,25 @@ def _cmd_pending_apply(prop_path, pending_path, token):
                   f"{entry['intentos']}/{PENDING_MAX_TRIES}", file=sys.stderr)
             return 1
         # 3 propuestas inválidas → se postea sin esos campos
-        _res, perr = post_batch(token, [dict(entry.get("msg")
-                                            or _msg_from_entry(entry))])
-        if perr:
-            print(f"post falló: {perr} (entrada se mantiene)", file=sys.stderr)
+        ok, reason = _post_queue(
+            token, entry.get("msg") or _msg_from_entry(entry), mid)
+        if not ok:
+            # N13: el servidor no confirmó → la entrada se mantiene
+            print(f"no aplicado {mid}: {reason} (entrada se mantiene)",
+                  file=sys.stderr)
             return 1
         entries = [e for e in entries if e.get("message_id") != mid]
         save_pending(pending_path, entries)
         print(f"posted-sin-campos {mid} ({entry['intentos']} intentos fallidos)")
         return 0
-    _res, perr = post_batch(token, [msg])
-    if perr:
-        print(f"post falló: {perr} (entrada se mantiene)", file=sys.stderr)
+    ok, reason = _post_queue(token, msg, mid)
+    if not ok:
+        # N13: el servidor no confirmó → la propuesta NO se pierde: se guarda
+        # en la entrada, que se mantiene en la cola con rc≠0
+        entry["msg"] = msg
+        save_pending(pending_path, entries)
+        print(f"no aplicado {mid}: {reason} (entrada se mantiene)",
+              file=sys.stderr)
         return 1
     entries = [e for e in entries if e.get("message_id") != mid]
     save_pending(pending_path, entries)
@@ -1310,15 +1384,19 @@ def _cmd_pending_timeout(pending_path, token):
     """--pending-timeout: el mismo pase que el automático al inicio de cada
     run (N8). Entradas con más de PENDING_LLM_TIMEOUT (6 h) se postean tal
     cual; si fallan el post y superan PENDING_TTL (24 h) se cuentan como
-    'perdidas' y rc≠0 — nunca se borran en silencio."""
+    'perdidas' y rc≠0 — nunca se borran en silencio. N13: si el servidor no
+    confirma (skipped/rejected/sin resultado) cuentan como 'no-aplicadas'
+    con su motivo y rc≠0; la entrada se mantiene."""
     entries = load_pending(pending_path)
-    posted, failed, lost, rest = _timeout_pass(
+    posted, failed, lost, blocked, rest = _timeout_pass(
         entries, time.time(), lambda ms: post_batch(token, ms))
     if len(rest) != len(entries):
         save_pending(pending_path, rest)
     print(f"timeout: posteados={len(posted)} fallidos={len(failed)} "
-          f"perdidas={len(lost)}")
-    return 0 if not failed and not lost else 1
+          f"perdidas={len(lost)} no-aplicadas={len(blocked)}")
+    for mid_, reason in blocked:
+        print(f"no aplicado {mid_}: {reason}")
+    return 0 if not failed and not lost and not blocked else 1
 
 
 def main(argv=None):
@@ -1377,23 +1455,32 @@ def main(argv=None):
     # superan 24 h cuentan como 'perdidas' (rc≠0), no se borran en silencio.
     qentries = None
     timeout_lost = 0
+    timeout_blocked = 0
+    reeval_blocked = 0
     if not args.dry_run:
         q0 = load_pending(args.pending)
-        t_posted, t_failed, t_lost, qentries = _timeout_pass(
+        t_posted, t_failed, t_lost, t_blocked, qentries = _timeout_pass(
             q0, time.time(), lambda ms: post_batch(token, ms))
         # N11: reevalúa el motivo al cargar la cola — las entradas que ya no
         # necesitan la cola (avisos encolados antes de la regla, etc.) se
         # postean tal cual sin esperar 6 h al timeout.
-        r_posted, r_failed, qentries = _reeval_pass(
+        r_posted, r_failed, qentries, r_blocked = _reeval_pass(
             qentries, lambda ms: post_batch(token, ms))
         if len(qentries) != len(q0):
             save_pending(args.pending, qentries)
-        if t_posted or t_failed or t_lost:
+        if t_posted or t_failed or t_lost or t_blocked:
             print(f"timeout: posteados={len(t_posted)} fallidos={len(t_failed)} "
-                  f"perdidas={len(t_lost)}")
-        if r_posted or r_failed:
-            print(f"reeval: posteados={len(r_posted)} fallidos={len(r_failed)}")
+                  f"perdidas={len(t_lost)} no-aplicadas={len(t_blocked)}")
+        for mid_, reason in t_blocked:
+            print(f"no aplicado {mid_}: {reason}")
+        if r_posted or r_failed or r_blocked:
+            print(f"reeval: posteados={len(r_posted)} fallidos={len(r_failed)} "
+                  f"no-aplicadas={len(r_blocked)}")
+        for mid_, reason in r_blocked:
+            print(f"no aplicado {mid_}: {reason}")
         timeout_lost = len(t_lost)
+        timeout_blocked = len(t_blocked)
+        reeval_blocked = len(r_blocked)
     for acct in args.account or DEFAULT_ACCOUNTS:
         run(acct, args.folder, args, state, token, summary,
             qentries if defer_on else None)
@@ -1417,12 +1504,17 @@ def main(argv=None):
     if summary["deferred"]:
         print("en-cola: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(summary["deferred"].items())))
-    # N10: el tope de la cola nunca descarta en silencio — contador explícito
+    # N10: el tope de la cola nunca descarta en silencio — contador explícito.
+    # N13: los descartes que el servidor no confirmó también cuentan y se
+    # imprime su motivo.
     cap = summary.get("cap") or {"posteados": [], "perdidas": []}
     if cap["posteados"] or cap["perdidas"]:
         print(f"cap: posteados={len(cap['posteados'])} "
               f"perdidas={len(cap['perdidas'])}")
-    return 1 if (timeout_lost or cap["perdidas"]) else 0
+    for m in cap.get("motivos") or []:
+        print(f"cap no aplicado {m}")
+    return 1 if (timeout_lost or cap["perdidas"] or timeout_blocked
+                 or reeval_blocked) else 0
 
 
 if __name__ == "__main__":

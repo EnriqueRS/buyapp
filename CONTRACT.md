@@ -47,6 +47,7 @@ aportar **uno o varios** artículos.
 | `tracking_number` | string ≤100 | no | |
 | `tracking_url` | string ≤2048 | no | **Solo `http://` o `https://`**. Si el correo da otra cosa, omitir el campo. |
 | `items` | array | no | Ver §4. |
+| `reprocess` | booleano | no | `true` reaplica un mensaje **ya procesado** (mismo `message_id`) como actualización — para rellenar huecos (p.ej. los artículos) de un pedido creado antes (N13). El servidor ignora el guard de `processed_messages`, pero el resto de reglas sigue: los nulos no sobrescriben, el guard de monotonía y el piso de estados (§7). Sin `message_id`, o con un `message_id` nunca procesado → `rejected`. |
 
 Reglas generales: campo desconocido o `null` = «no lo sé», **no borra** lo que ya hay.
 Cadena vacía = igual que `null`. Campo que supera el máximo → la app rechaza el mensaje
@@ -217,11 +218,17 @@ Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery
 |---|---|
 | `created` / `updated` | nada; cuenta el mensaje como procesado |
 | `unchanged` | nada; el correo no aportaba nada nuevo, pero queda registrado |
-| `skipped` | ya estaba procesado (`message_id` repetido); el reintento funcionó, no es error |
+| `skipped` | ya estaba procesado (`message_id` repetido); en un envío normal el reintento funcionó, no es error. En la cola de espera (N13): la entrada **no se borra** — se reintenta una vez con `reprocess: true` (§9.2); si el servidor sigue sin confirmar, la entrada se mantiene y el script devuelve rc≠0. |
 | `rejected` | **no reintentar**. Guardar `message_id` + `reason` para diagnóstico; es el aviso de que el parser o la regla de validación no encaja con ese correo. `falta received_at` o `campo demasiado largo` apuntan al parser, no a la app. |
 
 Marcar un correo como procesado solo cuando su resultado llegue en la respuesta. Un mensaje
 sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
+
+La cola de espera (N13) aplica la misma regla: una entrada solo sale de la cola cuando la
+respuesta confirma `created`, `updated` o `unchanged` para su `message_id`. Si el servidor
+responde `skipped`/`rejected` o la respuesta no trae resultado para ese mensaje, la entrada
+se **mantiene**, se imprime el motivo y el script devuelve rc≠0 — los datos de la propuesta
+no se pierden nunca.
 
 ## 9. Correo ya procesado
 
@@ -247,8 +254,12 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
 
 - Si el `message_id` ya está en la tabla de procesados, la app responde `skipped` y devuelve
   el `order_id` del primer procesamiento, **sin modificar nada**. Esto se comprueba **antes**
-  de validar el mensaje: un correo ya procesado sigue siendo `skipped` para siempre, aunque
-  cambien las reglas.
+  de validar el mensaje.
+- **Excepción (N13)**: con el campo opcional `reprocess: true` el guard se omite y el mensaje
+  se aplica como actualización — para rellenar huecos de un pedido creado antes (p.ej. los
+  artículos que el correo original no traía). El resto de reglas sigue en pie: los nulos no
+  sobrescriben campos existentes, el guard de monotonía y el piso de estados (§7). Sin
+  `message_id`, o con un `message_id` nunca procesado → `rejected`.
 - Por tanto, **reenviar no duplica pedidos ni eventos**. Es el mecanismo previsto para
   reintentos, ejecuciones solapadas y re-escaneos.
 
@@ -265,9 +276,13 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
   `message_id`** una vez corregido el parser o el campo que falló. No reintentar en bucle: si
   el `reason` es del propio correo (`falta order_ref`), ese correo no interesa y se descarta.
 - **Corregir un correo ya aceptado**: reenviarlo con el mismo `message_id` no hace nada
-  (`skipped`). Si sus datos eran incorrectos, corregirlos **a mano con el PATCH del dashboard**
-  (o dejarlos); no se manda el mismo correo con otro `message_id` para forzar el cambio, porque
-  eso sería un correo distinto y ensuciaría el histórico.
+  (`skipped`). Para **rellenar huecos** de un pedido creado antes (datos que faltaban),
+  reenviarlo con `reprocess: true` (N13): el servidor aplica la actualización
+  sin duplicar nada y siguen las reglas de §9.2. Si los datos eran
+  **incorrectos** (no faltantes),
+  corregirlos **a mano con el PATCH del dashboard**; no se manda el mismo correo con otro
+  `message_id` para forzar el cambio, porque eso sería un correo distinto y ensuciaría el
+  histórico.
 - Un `message_id` **no se reutiliza jamás** para contenido distinto. Si un correo necesita
   varios mensajes (§6.6), van con sufijo `#1`, `#2`. Tres o más refs distintas hacen del
   correo un resumen: descarte `digest`, sin sufijos (§6.6).

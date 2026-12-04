@@ -21,6 +21,12 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   (propuesta LLM validada con las reglas del ingest; a los 3 intentos inválidos
   se postea tal cual; enteros JSON enormes como 10^400 se rechazan sin reventar)
   y `--pending-timeout`; `--no-defer` desactiva la cola.
+- Campo opcional `reprocess: true` en ingest (CONTRACT §3/§9.2, N13): reaplica
+  un mensaje ya procesado como actualización para rellenar huecos de un pedido
+  creado antes (p.ej. artículos que faltaban). Mantiene las reglas existentes:
+  nulos no sobrescriben, guard de monotonía y piso de estados; sin `message_id`
+  o con uno nunca procesado → `rejected`. La rutina lo envía cuando el post de
+  una propuesta de la cola devuelve `skipped` (segunda intentona).
 - Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
   (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
   con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en
@@ -57,6 +63,14 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Cola de espera: el post se daba por bueno con el transporte OK aunque el
+  servidor respondiera `skipped`/`rejected` por mensaje — la entrada salía de
+  la cola y la propuesta (p.ej. los artículos de un pedido ya creado) se
+  perdía sin rastro (N13). Ahora `--pending-apply`, el timeout, la reevaluación
+  y el tope comprueban el `action` de cada mensaje: solo `created`/`updated`/
+  `unchanged` sacan la entrada; `skipped`/`rejected`/sin resultado la mantienen
+  con motivo explícito (`no aplicado <mid>: <reason>`) y rc≠0, y la propuesta
+  se guarda en la entrada para el próximo intento.
 - Parser de estado (N12): la entrega prevista/futura se tomaba como entrega
   hecha — 'Su pedido será entregado entre el martes 1 y…' o 'Entrega
   estimada' devolvían `delivered`, el correo contaba como aviso de estado,

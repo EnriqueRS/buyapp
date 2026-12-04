@@ -273,12 +273,25 @@ def process_message(conn, msg: dict) -> dict:
     sender = (str(msg["sender"]).strip() or None) if msg.get("sender") else None
     received_at = parse_dt(msg.get("received_at"))
 
+    # N13: 'reprocess': true (booleano) omite el guard de procesados y
+    # reaplica el mensaje como actualización — para rellenar huecos (p.ej.
+    # los artículos) de un pedido ya creado por un ingest anterior. El token
+    # ya autoriza la escritura y las reglas de la rama de updates siguen:
+    # nulos no sobrescriben, guard de monotonía y piso de estados. Sin
+    # message_id, o con un message_id no procesado previamente, no hay nada
+    # que reprocesar → rejected.
+    reprocess = msg.get("reprocess") is True
+    if reprocess and not mid:
+        return _result(None, None, "rejected", "reprocess requiere message_id")
     if mid:
         prev = conn.execute(
             "SELECT order_id FROM processed_messages WHERE message_id = %s", (mid,)
         ).fetchone()
-        if prev:
+        if prev and not reprocess:
             return _result(mid, prev["order_id"], "skipped", "message_id ya procesado")
+        if reprocess and not prev:
+            return _result(mid, None, "rejected",
+                           "reprocess: message_id no procesado previamente")
 
     if not store and not ref:
         return _result(mid, None, "rejected", "faltan store y order_ref")

@@ -657,6 +657,88 @@ def test_patch_manual_si_puede_reactivar(client, auth):
         "el override manual sigue libre (intencional)"
 
 
+# ---- N13: reprocess — reaplica un mensaje ya procesado para rellenar huecos
+
+def test_reprocess_sin_message_id_rechaza(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        {"store": TEST_STORE, "order_ref": "X-REPROC-NOMID",
+         "received_at": "2026-12-04T12:00:00Z", "reprocess": True}]}).json()["results"][0]
+    assert r["action"] == "rejected" and "message_id" in r["reason"]
+
+
+def test_reprocess_message_id_inexistente_rechaza(client, auth):
+    # 'reprocess' sobre un mensaje jamás procesado no tiene sentido → rejected
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp-nuevo", "X-REPROC-NUEVO", reprocess=True,
+            total=10.0)]}).json()["results"][0]
+    assert r["action"] == "rejected"
+
+
+def test_reprocess_actualiza_huecos_y_sale_de_skipped(client, auth):
+    # 1º ingest: pedido creado SIN artículos (el correo venía así)
+    r1 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp1", "X-REPROC-1", status="shipped",
+            total=42.0)]}).json()["results"][0]
+    assert r1["action"] == "created"
+    oid = r1["order_id"]
+
+    # reenvío normal: skipped — la idempotencia por message_id sigue intacta
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp1", "X-REPROC-1", status="shipped",
+            total=42.0)]}).json()["results"][0]
+    assert r2["action"] == "skipped"
+
+    # con reprocess:true la propuesta de la cola rellena los artículos
+    r3 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp1", "X-REPROC-1", reprocess=True,
+            items=[{"name": "Bola árbol", "quantity": 2,
+                    "unit_price": 21.0}])]}).json()["results"][0]
+    assert r3["action"] == "updated"
+    assert r3["order_id"] == oid
+
+    order = client.get(f"/api/orders/{oid}").json()
+    assert len(order["items"]) == 1
+    assert order["items"][0]["name"] == "Bola árbol"
+
+    # el guard sigue activo: un reenvío normal después vuelve a ser skipped
+    r4 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp1", "X-REPROC-1", status="shipped",
+            total=42.0)]}).json()["results"][0]
+    assert r4["action"] == "skipped"
+
+
+def test_reprocess_no_retrae_el_estado(client, auth):
+    r1 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp2", "X-REPROC-2", status="delivered",
+            received_at="2026-12-01T12:00:00Z")]}).json()["results"][0]
+    oid = r1["order_id"]
+    # reproceso con un estado MÁS ANTIGUO y fecha más vieja: no retrocede
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp2", "X-REPROC-2", status="confirmed",
+            received_at="2026-11-01T12:00:00Z",
+            reprocess=True)]}).json()["results"][0]
+    assert r2["action"] == "unchanged"
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "delivered"
+
+
+def test_reprocess_con_nulos_no_vacia_nada(client, auth):
+    r1 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp3", "X-REPROC-3", status="shipped", total=59.90,
+            carrier="SEUR", tracking_number="SEUR123",
+            items=[{"name": "Auriculares X", "quantity": 1,
+                    "unit_price": 59.90}])]}).json()["results"][0]
+    oid = r1["order_id"]
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("rp3", "X-REPROC-3", reprocess=True, total=None, carrier=None,
+            tracking_number=None, items=None)]}).json()["results"][0]
+    assert r2["action"] == "unchanged"
+    order = client.get(f"/api/orders/{oid}").json()
+    assert float(order["total"]) == 59.90
+    assert order["carrier"] == "SEUR"
+    assert order["tracking_number"] == "SEUR123"
+    assert len(order["items"]) == 1
+
+
 def MID_OF(suffix):
     from conftest import MID_PREFIX
     return MID_PREFIX + suffix

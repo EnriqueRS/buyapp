@@ -553,13 +553,22 @@ CONF_SIN_STATUS = mail(
     body="Pedido QW555444333 registrado.\n")
 
 
+def _ok_res(msgs):
+    """Respuesta de ingest que CONFIRMA cada mensaje (N13): el script solo
+    da por posteado un mensaje si el servidor devuelve created/updated/
+    unchanged."""
+    return {"results": [{"message_id": m.get("message_id"),
+                         "order_id": 1,
+                         "action": "created"} for m in msgs]}
+
+
 def _fake_run(monkeypatch, tmp_path, raws, extra=()):
     """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados)."""
     posted = []
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "list_ids",
                         lambda a, f, s: [(int(i), False)
@@ -696,7 +705,7 @@ def test_reeval_cola_posta_avisos_que_ya_no_aplican(monkeypatch, tmp_path,
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
@@ -743,7 +752,7 @@ def test_reeval_no_toca_entradas_que_siguen_aplican(monkeypatch, tmp_path,
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
@@ -876,7 +885,7 @@ def test_pending_apply_valido_postea_y_vacia(monkeypatch, tmp_path, capsys):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -896,7 +905,7 @@ def test_pending_apply_items_mapea_unit_price(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -915,7 +924,7 @@ def test_pending_apply_rechaza_totales_malos(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -934,7 +943,7 @@ def test_pending_apply_rechaza_items_malos(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -963,7 +972,7 @@ def test_pending_apply_mid_desconocido_o_propuesta_vacia(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -983,7 +992,7 @@ def test_pending_apply_tres_intentos_postea_tal_cual(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -1002,7 +1011,7 @@ def test_pending_timeout_postea_solo_mayores_de_6h(monkeypatch, tmp_path):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -1064,7 +1073,7 @@ def test_timeout_automatico_25h_se_postea(monkeypatch, tmp_path, capsys):
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
@@ -1156,7 +1165,7 @@ def test_pending_apply_entero_enorme_rechaza_sin_reventar(monkeypatch,
 
     def fake_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
@@ -1182,7 +1191,7 @@ def test_cap_cola_api_sano_postea_la_mas_vieja():
 
     def fake_post(msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     entries = []
     for i in range(50):
@@ -1271,7 +1280,7 @@ def test_run_cap_51_api_sano_postea_la_mas_vieja(monkeypatch, tmp_path,
 
     def ok_post(token, msgs):
         posted.extend(msgs)
-        return {"results": []}, None
+        return _ok_res(msgs), None
 
     monkeypatch.setattr(mr, "post_batch", ok_post)
     monkeypatch.setattr(mr, "list_ids",
@@ -1289,3 +1298,157 @@ def test_run_cap_51_api_sano_postea_la_mas_vieja(monkeypatch, tmp_path,
     entries = mr.load_pending(tmp_path / "pending.json")
     assert len(entries) == 50
     assert "<cap-0@tienda-demo.es>" not in {e["message_id"] for e in entries}
+
+
+# ---- N13: el servidor confirma por mensaje; skipped → reprocess
+
+def test_post_check_solo_confirma_created_updated_unchanged():
+    res = {"results": [
+        {"message_id": "<a@x.es>", "order_id": 1, "action": "created"},
+        {"message_id": "<b@x.es>", "order_id": 2, "action": "skipped",
+         "reason": "message_id ya procesado"},
+        {"message_id": "<c@x.es>", "action": "rejected", "reason": "x"},
+        {"message_id": "<d@x.es>", "action": "unchanged"}]}
+    assert mr._post_check(res, "<a@x.es>")[0] is True
+    ok, act, reason = mr._post_check(res, "<b@x.es>")
+    assert ok is False and act == "skipped" and "ya procesado" in reason
+    assert mr._post_check(res, "<c@x.es>")[1] == "rejected"
+    assert mr._post_check(res, "<d@x.es>")[0] is True
+    # sin resultado para el mensaje → fallo explícito (nunca 'ok' a ciegas)
+    ok, _act, reason = mr._post_check({"results": []}, "<a@x.es>")
+    assert ok is False and "sin resultado" in reason
+    assert mr._post_check(None, "<a@x.es>")[0] is False
+
+
+def test_apply_mensaje_ya_procesado_se_mantiene_informando(monkeypatch, tmp_path, capsys):
+    # N13: servidor responde 'skipped' → la entrada NO se borra; motivo
+    # explícito y rc≠0 (antes: 'posted' con el transporte OK y datos perdidos)
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+
+    def fake_post(token, msgs):
+        return {"results": [{"message_id": m["message_id"], "order_id": 1,
+                             "action": "skipped",
+                             "reason": "message_id ya procesado"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 10.0})
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "no aplicado" in err and "ya procesado" in err
+    assert len(mr.load_pending(tmp_path / "pending.json")) == 1
+
+
+def test_apply_skipped_reintenta_con_reprocess_y_sale(monkeypatch, tmp_path, capsys):
+    # segunda intentona con 'reprocess': true → el servidor confirma
+    # 'updated': la entrada sale de la cola y rc==0
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    posts = []
+
+    def fake_post(token, msgs):
+        posts.append(dict(msgs[0]))
+        if len(posts) == 1:
+            return {"results": [{"message_id": m["message_id"], "order_id": 1,
+                                 "action": "skipped",
+                                 "reason": "message_id ya procesado"}]}, None
+        return {"results": [{"message_id": m["message_id"], "order_id": 1,
+                             "action": "updated"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 10.0})
+    assert rc == 0
+    assert "posted" in capsys.readouterr().out
+    assert "reprocess" not in posts[0]
+    assert posts[1]["reprocess"] is True
+    assert posts[1]["total"] == 10.0          # la propuesta viaja con el post
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_apply_rejected_no_reintenta_y_mantiene(monkeypatch, tmp_path, capsys):
+    # 'rejected' no es 'ya procesado' → no se reintenta con reprocess
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    posts = []
+
+    def fake_post(token, msgs):
+        posts.append(dict(msgs[0]))
+        return {"results": [{"message_id": m["message_id"], "order_id": None,
+                             "action": "rejected",
+                             "reason": "campo demasiado largo"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 10.0})
+    assert rc == 1
+    assert len(posts) == 1 and "reprocess" not in posts[0]
+    assert len(mr.load_pending(tmp_path / "pending.json")) == 1
+    assert "no aplicado" in capsys.readouterr().err
+
+
+def test_apply_no_confirmado_guarda_la_propuesta(monkeypatch, tmp_path):
+    # N13: si el servidor no confirma, la propuesta NO se pierde: la entrada
+    # se mantiene y guarda el mensaje completado para el próximo intento
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+
+    def fake_post(token, msgs):
+        return {"results": []}, None          # sin resultado → no confirmado
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 10.0})
+    assert rc == 1
+    entries = mr.load_pending(tmp_path / "pending.json")
+    assert len(entries) == 1
+    assert entries[0]["msg"]["total"] == 10.0
+
+
+def test_timeout_no_confirmado_cuenta_y_mantiene(monkeypatch, tmp_path, capsys):
+    # N13: entrada de +6 h cuyo post el servidor no confirma → 'no-aplicada',
+    # la entrada se mantiene y rc≠0
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    p = tmp_path / "pending.json"
+    entries = mr.load_pending(p)
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=7)).isoformat()
+    mr.save_pending(p, entries)
+
+    def fake_post(token, msgs):
+        return {"results": [{"message_id": m["message_id"], "order_id": 1,
+                             "action": "skipped",
+                             "reason": "message_id ya procesado"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    rc = mr._cmd_pending_timeout(p, "token-falso")
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "no-aplicadas=1" in out and "no aplicado" in out
+    assert len(mr.load_pending(p)) == 1
+
+
+def test_cap_no_confirmado_cuenta_motivo(monkeypatch):
+    # N13: el tope postea la más vieja; si el servidor no la confirma,
+    # cuenta como perdida CON motivo explícito (no 'posteados' a ciegas)
+    entries = []
+    for i in range(50):
+        entries.append({"message_id": f"<m{i}@x.es>", "order_ref": f"QW{i}",
+                        "queued_at": (datetime.now(timezone.utc)
+                                      - timedelta(hours=1)).isoformat(),
+                        "intentos": 0, "reason": "falta_importe",
+                        "text": "x",
+                        "msg": {"message_id": f"<m{i}@x.es>", "total": 1.0}})
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+
+    def fake_post(token, msgs):
+        return {"results": [{"message_id": msgs[0]["message_id"], "order_id": 1,
+                             "action": "skipped",
+                             "reason": "message_id ya procesado"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    cap = {"posteados": [], "perdidas": [], "motivos": []}
+    mr.enqueue_pending(entries, {"message_id": "<m50@x.es>", "order_ref": "QW50",
+                                 "total": 1.0}, "falta_importe", "texto",
+                       post_fn=lambda ms: mr.post_batch("token-falso", ms),
+                       cap_stats=cap)
+    assert cap["posteados"] == []
+    assert cap["perdidas"] == ["<m0@x.es>"]
+    assert cap["motivos"] and "ya procesado" in cap["motivos"][0]

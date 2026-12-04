@@ -132,6 +132,17 @@ set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
     criterio se postea tal cual en ese mismo run y sale, contándose en el
     resumen (`reeval: posteados=N fallidos=M`); lo que no se extrajo sigue
     vacío, nunca se inventa.
+  - Confirmación por mensaje (N13): una entrada de la cola solo sale cuando el
+    servidor confirma `created`/`updated`/`unchanged` para su `message_id`
+    (el transporte OK no basta: antes un `skipped` del servidor borraba la
+    entrada y perdía la propuesta). Si el servidor responde `skipped`/
+    `rejected` o la respuesta no trae resultado, la entrada se mantiene, se
+    imprime el motivo (`no aplicado <mid>: <reason>`) y el run devuelve rc≠0;
+    la propuesta se guarda en la entrada para el próximo intento.
+    `--pending-apply` con `skipped` reintenta una vez con `reprocess: true`
+    (CONTRACT §9.2): la relectura rellena huecos de un pedido ya creado sin
+    pisotear las reglas del servidor. El tope del enqueue también anota el
+    motivo de cada descarte (`cap no aplicado <mid>: <reason>`).
   - `--no-defer`: desactiva la cola y postea directamente (el timeout
     automático sigue drenando lo que ya estuviera en cola; `--dry-run` nunca
     escribe la cola).
