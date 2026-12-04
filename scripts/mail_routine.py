@@ -94,9 +94,16 @@ ALNUM_TOK = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_\-]{5,19}\b")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # --- extracción best-effort (no inventar: si no, campo ausente) ---
-TOTAL_RE = re.compile(
-    r"(?:total|importe|total\s+(?:del\s+)?pedid[oa]|por\s+solo)[^\d\n]{0,24}"
-    r"(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?)\s*€?", re.I)
+# Total: prioridad por PALABRA CLAVE (decisión del usuario: el importe
+# PAGADO manda), no por posición en el correo. 'Total precios:' sin cifra no
+# le gana a 'Total pagado: X': la ventana [^\d\n] no salta de línea y el rank
+# (_total_rank) separa pagado(1) < importe/pedido(2) < simple(3) < carrito(4).
+TOTAL_CAND_RE = re.compile(
+    r"(total\s+pagado|total\s+a\s+pagar|gran\s+total|total\s+general|"
+    r"importe\s+(?:total|pagado|a\s+pagar)|total\s+(?:del\s+)?pedid[oa]|"
+    r"total\s+factura|total\s+carrito|subtotal|total\s+precios|total)"
+    r"[^\d\n]{0,20}"
+    r"(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?)\s*(?:€|EUR|USD|\$)?", re.I)
 ETA_RE = re.compile(
     r"(?:entrega|llegada)\s+(?:prevista|estimada|estimada el|aproximada)[^0-9\n]{0,24}"
     r"(\d{1,2}(?:[./-]\d{1,2}(?:[./-]\d{2,4})?)?|"
@@ -120,7 +127,14 @@ ITEM_LINE = re.compile(
     r"(?:\|[^\n]*)?$", re.M)
 ITEM_WITH_PRICE = re.compile(
     r"^[ \t]*(\d{1,2})[ \t]*[xX×][ \t]+(.{3,300}?)[ \t]*(?:-|\|)[ \t]*"
-    r"(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})[ \t]*€?[ \t]*$", re.M)
+    r"(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})[ \t]*(?:€|EUR|USD|\$)?[ \t]*$", re.M | re.I)
+# Orden inverso (cantidad tras el nombre): casa 'Nombre xN' y 'Nombre xN | precio'
+# (separador opcional '|' o '-'). El nombre queda limpio, sin 'xN' ni precio. El
+# [ \t]+ previo evita falsos por 'x' dentro de una palabra.
+ITEM_NAME_QTY_RE = re.compile(
+    r"^[ \t]*(.{3,300}?)[ \t]+[xX×][ \t]*(\d{1,2})[ \t]*"
+    r"(?:(?:\||-)[ \t]*(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})(?:[ \t]*(?:€|EUR|USD|\$))?)?"
+    r"[ \t]*$", re.M | re.I)
 
 ES_MONTHS = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5,
              "junio": 6, "julio": 7, "agosto": 8, "septiembre": 9,
@@ -339,6 +353,37 @@ def extract_eta(body, mail_dt):
         return None
 
 
+def _total_rank(keyword):
+    """Rango de la palabra clave de un total. El parser elige el de MENOR
+    rango, no el primero que aparece: 1 = pagado explícito, 2 = importe total
+    / total del pedido / factura, 3 = 'total' simple, 4 = carrito/subtotal/
+    precios (último recurso)."""
+    k = re.sub(r"\s+", " ", keyword.lower())
+    if re.search(r"pagado|a\s+pagar|gran\s+total|general", k):
+        return 1
+    if re.search(r"importe|pedid|factura", k):
+        return 2
+    if re.search(r"carrito|subtotal|precios", k):
+        return 4
+    return 3
+
+
+def _extract_total(body):
+    """Total del pedido por prioridad de palabra clave: primero el importe
+    PAGADO; si no, un 'total' simple; carrito/subtotal solo como último
+    recurso. 'Total precios:' sin cifra no genera candidato (la ventana no
+    salta de línea). None si no hay ninguna cifra válida."""
+    best_rank, best_amt = None, None
+    for m in TOTAL_CAND_RE.finditer(body):
+        rank = _total_rank(m.group(1))
+        amt = norm_amount(m.group(2))
+        if amt is None:
+            continue
+        if best_rank is None or rank < best_rank:
+            best_rank, best_amt = rank, amt
+    return best_amt
+
+
 def extract_items(store, body, subject=""):
     """Best-effort por tienda con fallback genérico; None si no hay confianza."""
     fn = {"amazon": _items_amazon}.get(store, _items_generic)
@@ -384,6 +429,19 @@ def _items_generic(body):
         price = norm_amount(m.group(3))
         if price:
             it["unit_price"] = price
+        out.append(it)
+    if out:
+        return out[:20]
+    # Orden inverso: "Nombre xN [| precio]" (cantidad tras el nombre).
+    for m in ITEM_NAME_QTY_RE.finditer(body):
+        name = _clean_name(m.group(1))
+        if not name:
+            continue
+        it = {"name": name, "quantity": max(1, int(m.group(2)))}
+        if m.group(3):
+            price = norm_amount(m.group(3))
+            if price:
+                it["unit_price"] = price
         out.append(it)
     if out:
         return out[:20]
@@ -482,10 +540,7 @@ def build_messages(raw: bytes):
     if total_found >= 3:
         return [], "digest"                   # lista de pedidos, no un correo de pedido
     status = status_for(subject, body)
-    total = None
-    mt = TOTAL_RE.search(body)
-    if mt:
-        total = norm_amount(mt.group(1))
+    total = _extract_total(body)
     carrier = None
     mc = CARRIER_RE.search(body)
     if mc:

@@ -227,6 +227,66 @@ def test_items_no_inventar():
     assert its["Ratón inalámbrico M185"]["unit_price"] == 9.99
 
 
+def test_total_prioridad_pagado_sobre_carrito():
+    # 'Total precios:' sin cifra NO genera candidato; el pagado manda sobre
+    # el carrito y sobre el total simple.
+    body = ("Total precios:\nTotal carrito: 5.91 EUR\n"
+            "Otros cargos: 0.0 EUR\nGastos de envío: 4.95 EUR\n"
+            "Total pagado: 10.86 EUR\n")
+    assert mr._extract_total(body) == 10.86
+    # pagado > total del pedido
+    assert mr._extract_total("Total del pedido: 5.91 EUR\nTotal pagado: 10.86 EUR") == 10.86
+    # pagado > total simple
+    assert mr._extract_total("Total: 20.00 EUR\nTotal pagado: 10.86 EUR") == 10.86
+    # total simple > carrito
+    assert mr._extract_total("Total carrito: 7.50 EUR\nTotal: 9.99 EUR") == 9.99
+    # carrito como último recurso cuando no hay nada mejor
+    assert mr._extract_total("Total carrito: 7.50 EUR") == 7.5
+    # todo en una línea: la prioridad (rank) salva el pagado
+    assert mr._extract_total(
+        "Total precios: Total carrito: 5.91 EUR Total pagado: 10.86 EUR") == 10.86
+
+
+def test_item_inverso_y_regresiones():
+    # orden inverso 'Nombre xN | precio' (cantidad después del nombre)
+    assert mr._items_generic("Bola árbol Navidad redonda x1 | 5.91 EUR") == [
+        {"name": "Bola árbol Navidad redonda", "quantity": 1, "unit_price": 5.91}]
+    # 'Nombre xN' sin precio
+    assert mr._items_generic("Fundas de silicona x3") == [
+        {"name": "Fundas de silicona", "quantity": 3}]
+    # regresión: orden directo con precio en EUR (antes el precio se comía en el nombre)
+    assert mr._items_generic("2 x Calcetines - 5.99 EUR") == [
+        {"name": "Calcetines", "quantity": 2, "unit_price": 5.99}]
+    # regresión: orden directo sin precio
+    assert mr._items_generic("3 x Funda") == [{"name": "Funda", "quantity": 3}]
+    # regresión: Amazon importe único (artículo sin precio + total → un item)
+    assert mr._items_generic("1 x Auriculares Bluetooth\nTotal: 59,90 €") == [
+        {"name": "Auriculares Bluetooth", "quantity": 1}]
+
+
+def test_tienda_regalos_total_pagado_e_item_inverso():
+    # caso de tienda de regalos promocionales con tienda y ref sintéticas:
+    # importe PAGADO (no el carrito) y artículo en orden inverso 'Nombre xN | precio'.
+    body = ("Pedido WX99887766 confirmado.\n"
+            "Bola árbol Navidad redonda x1 | 5.91 EUR\n"
+            "Total precios:\n"
+            "Total carrito: 5.91 EUR\n"
+            "Otros cargos: 0.0 EUR\n"
+            "Gastos de envío: 4.95 EUR\n"
+            "Total pagado: 10.86 EUR\n")
+    raw = mail("Confirmación de pedido WX99887766",
+               "Tienda Demo <pedidos@tienda-demo.es>", "<td-1@tienda-demo.es>",
+               "Wed, 02 Dec 2026 12:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    m = msgs[0]
+    assert m["store"] == "tienda-demo"
+    assert m["order_ref"] == "WX99887766"
+    assert m["total"] == 10.86          # pagado, no el carrito (5.91)
+    assert m["items"] == [{"name": "Bola árbol Navidad redonda",
+                           "quantity": 1, "unit_price": 5.91}]
+
+
 def test_sheinnotice_mapea_a_shein():
     # caso real visto en el buzón: SHEIN envía desde sheinnotice.com
     body = "Número de pedido: GSO9ZZ0000ZZZ01\nTu pedido ha sido enviado"

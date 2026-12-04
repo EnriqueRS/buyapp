@@ -50,6 +50,15 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Parser de la rutina — total e ítems (caso real de tienda de regalos
+  promocionales): `total` ya no toma la primera aparición de «total», sino la de
+  mayor prioridad (pagado/a pagar > importe/pedido/factura > total simple >
+  carrito/subtotal), de modo que «Total pagado: 10,86 EUR» gana a «Total
+  carrito: 5,91 EUR» y un «Total precios:» sin cifra no compite
+  (`_extract_total` + `_total_rank`). `_items_generic` entiende además el orden
+  inverso «Nombre xN [| precio]» (cantidad después del nombre, nombre limpio) y
+  `ITEM_WITH_PRICE` acepta sufijo `EUR`/`USD`/`$` (antes el precio en EUR se
+  comía en el nombre). Tests con el formato exacto y regresiones de lo ya soportado.
 - `find_refs` (QA mayor): asunto y cuerpo se parsean POR SEPARADO (antes
   `subject + "\n" + body` permitía que un asunto acabado en «pedidos» cruzara
   el salto de línea y devorara la primera palabra del cuerpo → refs perdidas o
