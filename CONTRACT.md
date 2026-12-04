@@ -4,7 +4,9 @@ Lo que la rutina horaria debe enviar a buyapp, y nada más. La rutina **lee corr
 la app **solo valida, guarda y muestra**. Este documento es el límite entre las dos: si algo
 falla en el dashboard, se puede decidir de qué lado está mirando qué campo de aquí.
 
-Versión 1 · 2026-12-04 · consume `POST /api/ingest` de buyapp.
+Versión 2 · 2026-12-04 · consume `POST /api/ingest` de buyapp.
+Cambios v2: §5 (qué correo nos interesa) y §9 (correo ya procesado) definidos; secciones
+posteriores renumeradas. Sin cambios en el formato de envío.
 
 ## 1. Transporte
 
@@ -30,12 +32,12 @@ aportar **uno o varios** artículos.
 
 | campo | tipo | obligatorio | regla |
 |---|---|---|---|
-| `message_id` | string ≤100 | **sí** | Identidad estable del correo (cabecera `Message-ID` de IMAP, o `id` de Gmail). Reenviarlo no duplica nada. |
+| `message_id` | string ≤100 | **sí** | Identidad estable del correo (cabecera `Message-ID` de IMAP, o `id` de Gmail). Reenviarlo no duplica nada. Reglas exactas en §9. |
 | `store` | string ≤50 | **sí** | Minúsculas, sin espacios: `amazon`, `aliexpress`, `shein`, `temu`, `ebay`, `aliexpress_es`… El nombre visible va en la UI; aquí solo el id. |
 | `order_ref` | string ≤100 | **sí** | Número de pedido tal como lo da la tienda. Sin prefijos inventados. |
-| `status` | string | no | Solo uno de: `confirmed`, `preparing`, `shipped`, `out_for_delivery`, `delivered`, `cancelled`, `returned`. Si hay duda, **omitir** (ver §5). |
+| `status` | string | no | Solo uno de: `confirmed`, `preparing`, `shipped`, `out_for_delivery`, `delivered`, `cancelled`, `returned`. Si hay duda, **omitir** (ver §6). |
 | `subject` | string ≤300 | no | Asunto tal cual; solo para depurar/rechazos. No se muestra en la UI. |
-| `received_at` | ISO 8601 | **sí** | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§6). Sin ella la app rechaza el mensaje: un `status` sin fecha podría retroceder un pedido. |
+| `received_at` | ISO 8601 | **sí** | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§7). Sin ella la app rechaza el mensaje: un `status` sin fecha podría retroceder un pedido. |
 | `placed_at` | ISO 8601 | no | Fecha del pedido. |
 | `eta_date` | `YYYY-MM-DD` | no | Entrega estimada. |
 | `total` | número | no | Punto decimal, sin símbolo ni separador de miles: `59.90`. Si el correo trae `59,90`, convertir. La app rechaza los importes ambiguos (`1,234` no se sabe si son mil doscientos o uno y pico): mandarlo ya resuelto. Debe ser un número **finito**: `NaN`/`±Infinity` (literales que algunos JSON producen) no son importes y la app los descarta como ausentes — nunca se guardan ni devuelven (Security N7). |
@@ -63,12 +65,83 @@ entero (`rejected` con `reason`); por eso la rutina debe truncar `title`/nombres
 - `items` **presente y no vacío** sustituye la lista completa del pedido. Si no se manda o
   va vacío, los artículos ya guardados no se tocan.
 
-## 5. Cómo convertir el correo en campos
+## 5. Qué correo nos interesa (filtro)
 
-1. Clasificar el correo: ¿es un pedido/actualización de alguna tienda conocida? Si no,
-   **no enviarlo** (no mandes el buzón entero).
-2. Extraer `store` y `order_ref` del cuerpo o del asunto. Sin `order_ref` no hay pedido:
-   **no enviar el mensaje**; si se envía, la app lo rechaza igualmente.
+La app no ve el buzón: **la rutina decide qué enviar**. Un correo entra solo si cumple las
+tres condiciones a la vez. Si falla una, **no se envía**: nunca se manda el buzón entero ni
+se envía «por si acaso».
+
+1. **Remitente de una tienda conocida.** Se mira el **dominio** del `From` (la parte tras la
+   `@`), no el nombre visible: un «Amazon» desde `gmail.com` no es Amazon. Si la cuenta de
+   correo da SPF/DKIM/DMARC, se exige que pasen; si no se puede comprobar, se exige que el
+   dominio esté en la lista.
+2. **Contenido transaccional.** El asunto o el cuerpo habla de un pedido real: confirmación,
+   preparación, envío, reparto, entrega, cancelación, devolución, o una actualización de
+   seguimiento. No vale una factura suelta ni un aviso de cuenta.
+3. **Pedido identificable.** Se puede extraer un `order_ref` del asunto o del cuerpo (§6,
+   paso 2). Sin número de pedido no hay dónde guardarlo.
+
+### 5.1 Tiendas y dominios aceptados
+
+Lista inicial; se amplía con correos reales, no con suposiciones.
+
+| `store` | dominios del remitente (sufijo) |
+|---|---|
+| `amazon` | `amazon.es`, `amazon.com`, `amazon.de`, `amazon.co.uk` |
+| `aliexpress` | `aliexpress.com`, `aliexpress.es` |
+| `shein` | `shein.com`, `shein.es` |
+| `temu` | `temu.com` |
+| `ebay` | `ebay.es`, `ebay.com` |
+| `mediamarkt` | `mediamarkt.es` |
+| `pccomponentes` | `pccomponentes.com` |
+| `fnac` | `fnac.es` |
+| `elcorteingles` | `elcorteingles.es` |
+| `carrefour` | `carrefour.es` |
+| `decathlon` | `decathlon.es` |
+| `ikea` | `ikea.com`, `ikea.es` |
+| `zara` | `zara.com` |
+
+- El remitente puede ser un subdominio (`envios@mail.amazon.es`): se compara por **sufijo de
+  dominio**, no por igualdad exacta, pero solo con los dominios de la tabla.
+- **Tienda no listada**: si el correo es claramente transaccional y trae pedido, usar como
+  `store` el dominio raíz en minúsculas sin TLD (`mediamarkt`, `pccomponentes`). `unknown` se
+  reserva para cuando el dominio no identifica ninguna marca (`noreply@mail123.com`).
+- No añadir una tienda a esta tabla solo porque llegue un correo suyo: añadirla cuando el
+  usuario quiera seguir sus pedidos.
+
+### 5.2 Qué NO nos interesa (nunca enviar)
+
+| señal en asunto o cuerpo | motivo |
+|---|---|
+| «oferta», «rebajas», «% dto», «solo hoy», «chollos», «novedades» | marketing |
+| «recomendado para ti», «basado en tus compras» | recomendaciones |
+| «carrito abandonado», «vuelve a por», «precio ha bajado» | no es un pedido |
+| «valora tu compra», «opina», «review», «cuéntanos» | opiniones |
+| «contraseña», «inicia sesión», «verifica tu identidad», «nueva dirección» | cuenta/seguridad |
+| «factura» de servicios (luz, teléfono, suscripciones) | no es un pedido de tienda |
+| newsletter, publicidad de terceros, afiliados | publicidad |
+| aviso de transporte genérico sin número de pedido de tienda | no hay `order_ref` |
+
+Si hay duda entre transaccional y promocional, **no enviar**. Es preferible perder una
+actualización a ensuciar el dashboard.
+
+### 5.3 De dónde se lee
+
+- Solo la **bandeja de entrada** o una etiqueta/carpeta dedicada (p. ej. `Compras`).
+- Nunca `Spam`, `Papelera`, `Enviados` ni borradores.
+- Se decide con el **texto** (asunto y cuerpo en texto plano); no se sigue ningún enlace del
+  correo ni se abren adjuntos para clasificarlo.
+
+## 6. Cómo convertir el correo en campos
+
+1. Aplicar el filtro de §5. Si no pasa, **no enviarlo**.
+2. Extraer `store` (tabla §5.1) y `order_ref`. El número de pedido aparece normalmente junto a
+   «pedido», «order», «nº», «#», o en el asunto. Patrón seguro solo para Amazon
+   (`\b\d{3}-\d{7}-\d{7}\b`, p. ej. `402-1234567-1234567`); para el resto, usar el número
+   alfanumérico de 10–20 caracteres que acompañe a «pedido/order», validado contra el propio
+   correo (la misma cadena en asunto y cuerpo). Los patrones se amplían con correos reales:
+   **no inventar uno**. Sin `order_ref` no hay pedido: **no enviar el mensaje**; si se envía,
+   la app lo rechaza igualmente.
 3. Mapear el texto a un estado canónico. Si el correo no dice nada claro sobre el estado,
    omitir `status` y enviar solo lo demás (por ejemplo, un correo de "pedido confirmado, aquí
    tienes el seguimiento" sí aporta `tracking_number` y `tracking_url` aunque el estado ya
@@ -88,8 +161,12 @@ entero (`rejected` con `reason`); por eso la rutina debe truncar `title`/nombres
 4. Fechas siempre en ISO 8601 con zona (`2026-12-04T09:12:00Z`). Si el correo solo trae
    "4 de diciembre", completar el año y enviar solo la fecha (`eta_date: 2026-12-04`).
 5. Importes: convertir coma decimal a punto, quitar `€`/`$` y separadores de miles.
+6. Un correo con **dos pedidos distintos** genera **dos** mensajes, cada uno con su
+   `order_ref` y el mismo `message_id` base más un sufijo (`<Message-ID>#1`, `<Message-ID>#2`),
+   porque el `message_id` es la clave de idempotencia (§9) y no puede repetirse entre dos
+   mensajes de contenido distinto.
 
-## 6. Estados: orden y fuera de secuencia
+## 7. Estados: orden y fuera de secuencia
 
 Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery` → `delivered`.
 `cancelled` y `returned` son terminales.
@@ -104,7 +181,7 @@ Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery
 - Nunca inventar un estado intermedio para "forzar" el avance. Peor un pedido quieto que
   uno mintiendo.
 
-## 7. Respuesta y qué hacer con ella
+## 8. Respuesta y qué hacer con ella
 
 ```json
 {"results": [{"message_id": "…", "order_id": 42, "action": "updated", "reason": null}]}
@@ -115,14 +192,68 @@ Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery
 | acción | qué hace la rutina |
 |---|---|
 | `created` / `updated` | nada; cuenta el mensaje como procesado |
-| `unchanged` | nada; el correo no aportaba nada nuevo |
-| `skipped` | ya estaba procesado (`message_id` repetido); reintento correcto |
+| `unchanged` | nada; el correo no aportaba nada nuevo, pero queda registrado |
+| `skipped` | ya estaba procesado (`message_id` repetido); el reintento funcionó, no es error |
 | `rejected` | **no reintentar**. Guardar `message_id` + `reason` para diagnóstico; es el aviso de que el parser o la regla de validación no encaja con ese correo. `falta received_at` o `campo demasiado largo` apuntan al parser, no a la app. |
 
 Marcar un correo como procesado solo cuando su resultado llegue en la respuesta. Un mensaje
 sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
 
-## 8. Arranque y límites
+## 9. Correo ya procesado
+
+### 9.1 Cómo se identifica un correo
+
+`message_id` es la identidad del correo y la única clave de idempotencia. Reglas:
+
+- **IMAP**: cabecera `Message-ID` **tal cual**, sin recortar, sin cambiar mayúsculas, sin
+  quitar `< >`. Si supera los 100 caracteres del contrato, enviar el SHA-256 en hexadecimal
+  (64 caracteres) de ese valor exacto; así sigue siendo determinista entre ejecuciones.
+- **Gmail API**: el `id` interno del mensaje (estable para siempre). Si se usa IMAP sobre
+  Gmail, la cabecera `Message-ID`.
+- **Nunca** usar como identidad: el número de secuencia/UID del buzón, la posición en la
+  bandeja, la fecha de ejecución, el asunto (se repite), ni un contador propio.
+- Un correo **reenviado** por un filtro tiene un `Message-ID` nuevo: se trata como correo
+  nuevo. Por eso la rutina no debe reenviarse correos a sí misma ni duplicar la bandeja.
+
+### 9.2 Qué hace la app si se repite
+
+- Si el `message_id` ya está en la tabla de procesados, la app responde `skipped` y devuelve
+  el `order_id` del primer procesamiento, **sin modificar nada**. Esto se comprueba **antes**
+  de validar el mensaje: un correo ya procesado sigue siendo `skipped` para siempre, aunque
+  cambien las reglas.
+- Por tanto, **reenviar no duplica pedidos ni eventos**. Es el mecanismo previsto para
+  reintentos, ejecuciones solapadas y re-escaneos.
+
+### 9.3 Qué hace la rutina con un correo que ya procesó
+
+- **Primera vez**: enviar y esperar respuesta. Solo se da por procesado cuando la respuesta
+  trae ese `message_id` con `created`, `updated`, `unchanged` o `skipped`.
+- **Reintento por red/timeout/5xx/429**: reenviar el mismo lote con **los mismos**
+  `message_id`. Los ya guardados volverán `skipped`; los que falten se guardan. Nunca cambiar
+  el `message_id` «para que pase».
+- **Respuesta parcial** (el lote se cortó a medias): reenviar solo los mensajes sin resultado,
+  con su `message_id` original.
+- **`rejected`**: no queda registrado en la app, así que **se puede reenviar con el mismo
+  `message_id`** una vez corregido el parser o el campo que falló. No reintentar en bucle: si
+  el `reason` es del propio correo (`falta order_ref`), ese correo no interesa y se descarta.
+- **Corregir un correo ya aceptado**: reenviarlo con el mismo `message_id` no hace nada
+  (`skipped`). Si sus datos eran incorrectos, corregirlos **a mano con el PATCH del dashboard**
+  (o dejarlos); no se manda el mismo correo con otro `message_id` para forzar el cambio, porque
+  eso sería un correo distinto y ensuciaría el histórico.
+- Un `message_id` **no se reutiliza jamás** para contenido distinto. Si un correo necesita
+  varios mensajes (§6.6), van con sufijo `#1`, `#2`.
+
+### 9.4 Cursor de la rutina
+
+- Guardar el punto de lectura del buzón (`UIDVALIDITY` + último `UID` por carpeta, o
+  `historyId` de Gmail) para no releer el archivo entero en cada ejecución.
+- Si el cursor se pierde o el buzón cambia (`UIDVALIDITY` distinto), releer solo los
+  **últimos 7 días** y dejar que la app responda `skipped` a lo ya visto. Nunca reenviar el
+  buzón completo.
+- La rutina **no borra** filas de `processed_messages` ni toca la base de datos: si se vacía
+  esa tabla, los correos antiguos se reprocesarían como nuevos. Solo la app escribe ahí.
+
+## 10. Arranque y límites
 
 - Primera ejecución: solo ventana de 7 días hacia atrás (o desde la última ejecución
   guardada), para no inundar el dashboard con el archivo del buzón.
@@ -130,10 +261,10 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
   sin problema: la idempotencia y la unicidad `(store, order_ref)` lo soportan.
 - La rutina no borra pedidos, no cambia estados a mano y no llama a `PATCH`.
 
-## 9. Lo que la rutina NO puede prometer
+## 11. Lo que la rutina NO puede prometer
 
 - `subject` no se muestra en ningún sitio (solo se guarda en `processed_messages` para depurar).
-- Si un correo trae dos pedidos distintos, enviar **dos** mensajes, uno por `order_ref`.
+- Si un correo trae dos pedidos distintos, enviar **dos** mensajes, uno por `order_ref` (§6.6).
 - Si un correo trae un pedido cuya `store` no está en la lista conocida, usar el dominio real
   en minúsculas (`mediamarkt`, `pccomponentes`, …) en vez de `unknown`; `unknown` se reserva
   para lo que de verdad no tiene marca identificable.

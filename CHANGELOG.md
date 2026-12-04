@@ -25,6 +25,14 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 - Tests de histórico/estadísticas (bordes inclusivos, paginación con total,
   `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
 
+### Changed
+- CONTRACT v2: sección nueva §5 «Qué correo nos interesa» (dominios por tienda,
+  contenido transaccional, `order_ref` obligatorio, lista de lo que nunca se
+  envía, carpeta de lectura) y §9 «Correo ya procesado» (`message_id` estable,
+  `skipped`, reintentos con el mismo id, `rejected` reenviable, corrección de un
+  correo aceptado por PATCH, cursor del buzón). Secciones renumeradas; el
+  formato de envío no cambia.
+
 ### Fixed
 - Importes no finitos (Security N7): `total`/`unit_price` con `NaN` o
   `±Infinity` (literales JSON) se descartan como ausentes en lugar de
