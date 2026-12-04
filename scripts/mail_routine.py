@@ -39,8 +39,11 @@ TIMEOUT = 30
 STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
 # --- cola de espera LLM (differ): tienda+ref extraídas pero falta importe o
 # artículos → el correo NO se postea todavía; Doveworker propone esos campos
-# y --pending-apply valida y postea. Sin LLM no se pierde nada: a las 6 h
-# --pending-timeout postea tal cual. TTL duro 24 h, máx 50 entradas.
+# y --pending-apply valida y postea. Sin LLM no se pierde nada: el timeout
+# (automático al inicio de cada run, o --pending-timeout) postea tal cual lo
+# que supera 6 h; lo que lleva >24 h sin poder postearse cuenta como
+# 'perdida' (rc≠0) y se mantiene en la cola — nunca se borra en silencio.
+# Tope de 50 entradas aplicado en el enqueue.
 PENDING_DEFAULT = Path.home() / ".local/state/buyapp/pending.json"
 PENDING_TTL = 24 * 3600
 PENDING_MAX = 50
@@ -772,40 +775,26 @@ def _parse_iso(s):
         return None
 
 
-def _prune(entries, now):
-    """Descarta corruptas y caducadas (más de PENDING_TTL); deja como máximo
-    PENDING_MAX, las más recientes."""
-    out = []
-    for e in entries:
-        if not isinstance(e, dict) or not e.get("message_id"):
-            continue
-        q = _parse_iso(e.get("queued_at"))
-        if q is None or now - q.timestamp() > PENDING_TTL:
-            continue
-        out.append(e)
-    out.sort(key=lambda e: str(e.get("queued_at") or ""))
-    return out[-PENDING_MAX:]
-
-
 def load_pending(path, now=None):
-    """Cola actual (TTL y tope aplicados). Archivo roto o inexistente → []."""
-    now = now if now is not None else time.time()
+    """Cola actual TAL CUAL (N8: no se poda al cargar — una entrada vieja no
+    puede desaparecer antes de que el timeout la postee o la cuente como
+    'perdida'). Archivo roto o inexistente → []."""
     try:
         entries = json.loads(Path(path).read_text())
     except Exception:
         entries = []
     if not isinstance(entries, list):
         entries = []
-    return _prune(entries, now)
+    return entries
 
 
 def save_pending(path, entries):
-    """Escribe la cola atómica y en modo 600 (lleva texto de correos)."""
+    """Escribe la cola atómica y en modo 600 (lleva texto de correos).
+    Sin poda: el envejecimiento lo resuelve el timeout, no el borrado (N8)."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(_prune(entries, time.time()),
-                              ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=1))
     os.chmod(tmp, 0o600)
     tmp.replace(p)
 
@@ -843,16 +832,25 @@ def enqueue_pending(entries, msg, reason, text, now=None):
         "text": text[:PENDING_TEXT_MAX], "queued_at": ts, "intentos": 0,
         "reason": reason, "msg": msg,
     })
+    # tope PENDING_MAX en el enqueue (N8: load/save ya no podan)
+    if len(entries) > PENDING_MAX:
+        entries.sort(key=lambda e: str(e.get("queued_at") or ""))
+        del entries[:-PENDING_MAX]
     return entries
 
 
 def _valid_total(v):
     """Total de una propuesta LLM: numérico finito >0 y ≤99999999.99 (las
-    mismas reglas que norm_amount/parse_money) o cadena normalizable."""
+    mismas reglas que norm_amount/parse_money) o cadena normalizable.
+    Enteros JSON enormes (10^400) → OverflowError de float() se captura y
+    rechaza la propuesta (N9)."""
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
-        f = float(v)
+        try:
+            f = float(v)
+        except (OverflowError, ValueError):
+            return None
         if not math.isfinite(f) or f <= 0 or f > 99_999_999.99:
             return None
         return round(f, 2)
@@ -874,8 +872,12 @@ def _valid_items(items):
         if not isinstance(name, str) or not (1 <= len(name.strip()) <= 300):
             return None
         q = it.get("quantity")
-        if isinstance(q, bool) or not isinstance(q, (int, float)) \
-                or not float(q).is_integer() or not (1 <= int(q) <= 99):
+        if isinstance(q, bool) or not isinstance(q, (int, float)):
+            return None
+        try:                       # quantity 10^400 → OverflowError (N9)
+            if not float(q).is_integer() or not (1 <= int(q) <= 99):
+                return None
+        except (OverflowError, ValueError):
             return None
         d = {"name": name.strip(), "quantity": int(q)}
         if "price" in it or "unit_price" in it:
@@ -930,6 +932,42 @@ def validate_proposal(entry, prop):
     if items is not None:
         msg["items"] = items
     return msg, None
+
+
+def _timeout_pass(entries, now, post_fn):
+    """(posteados, fallidos, perdidos, resto) — capa pura del timeout, la
+    usan --pending-timeout y la ejecución automática al inicio de cada run
+    (N8: el TTL nunca borra entradas en silencio).
+
+    Entradas con más de PENDING_LLM_TIMEOUT (6 h) se postean tal cual:
+      · post OK → salen de la cola (posteados).
+      · post falla y < 24 h → se mantienen para reintento (fallidos).
+      · post falla y > 24 h → 'perdidos': se CUENTAN y se mantienen en la
+        cola (rc≠0 en cada run hasta resolverlos); nunca se borran en
+        silencio.
+    Basura (no dict, sin message_id) → perdida contada y fuera: no se puede
+    postear ni emparejar. queued_at ilegible → edad infinita: se intenta
+    postear ya."""
+    posted, failed, lost, rest = [], [], [], []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("message_id"):
+            lost.append(e.get("message_id") if isinstance(e, dict) else None)
+            continue
+        q = _parse_iso(e.get("queued_at"))
+        age = (now - q.timestamp()) if q is not None else float("inf")
+        if age <= PENDING_LLM_TIMEOUT:
+            rest.append(e)
+            continue
+        _res, perr = post_fn([dict(e.get("msg") or _msg_from_entry(e))])
+        if not perr:
+            posted.append(e["message_id"])
+        elif age > PENDING_TTL:
+            lost.append(e["message_id"])
+            rest.append(e)
+        else:
+            failed.append(e["message_id"])
+            rest.append(e)
+    return posted, failed, lost, rest
 
 
 # ---------------------------------------------------------------- capa live
@@ -1152,27 +1190,18 @@ def _cmd_pending_apply(prop_path, pending_path, token):
 
 
 def _cmd_pending_timeout(pending_path, token):
-    """--pending-timeout: entrada con más de PENDING_LLM_TIMEOUT (6 h) se
-    postea tal cual (sin esperar al LLM) y sale de la cola. Sin LLM no se
-    pierde nada."""
-    now = time.time()
-    entries = load_pending(pending_path, now)
-    expired = [e for e in entries
-               if now - _parse_iso(e.get("queued_at")).timestamp()
-               > PENDING_LLM_TIMEOUT]
-    if not expired:
-        print("timeout: sin entradas de más de 6 h")
-        return 0
-    posted, failed = [], []
-    for e in expired:
-        _res, perr = post_batch(token, [dict(e.get("msg")
-                                            or _msg_from_entry(e))])
-        (failed if perr else posted).append(e.get("message_id"))
-    gone = set(posted)
-    entries = [e for e in entries if e.get("message_id") not in gone]
-    save_pending(pending_path, entries)
-    print(f"timeout: posteados={len(posted)} fallidos={len(failed)}")
-    return 0 if not failed else 1
+    """--pending-timeout: el mismo pase que el automático al inicio de cada
+    run (N8). Entradas con más de PENDING_LLM_TIMEOUT (6 h) se postean tal
+    cual; si fallan el post y superan PENDING_TTL (24 h) se cuentan como
+    'perdidas' y rc≠0 — nunca se borran en silencio."""
+    entries = load_pending(pending_path)
+    posted, failed, lost, rest = _timeout_pass(
+        entries, time.time(), lambda ms: post_batch(token, ms))
+    if len(rest) != len(entries):
+        save_pending(pending_path, rest)
+    print(f"timeout: posteados={len(posted)} fallidos={len(failed)} "
+          f"perdidas={len(lost)}")
+    return 0 if not failed and not lost else 1
 
 
 def main(argv=None):
@@ -1226,10 +1255,25 @@ def main(argv=None):
                "budget_stop": False, "reject_detail": [], "seen_restore_fail": 0,
                "rejects": Counter(), "deferred": Counter(), "t0": time.time()}
     defer_on = not args.dry_run and not args.no_defer
-    qentries = load_pending(args.pending) if defer_on else None
+    # N8: el timeout corre automático al inicio de cada run (nunca en
+    # dry-run): entradas >6 h se postean tal cual; las que fallan el post y
+    # superan 24 h cuentan como 'perdidas' (rc≠0), no se borran en silencio.
+    qentries = None
+    timeout_lost = 0
+    if not args.dry_run:
+        q0 = load_pending(args.pending)
+        t_posted, t_failed, t_lost, qentries = _timeout_pass(
+            q0, time.time(), lambda ms: post_batch(token, ms))
+        if len(qentries) != len(q0):
+            save_pending(args.pending, qentries)
+        if t_posted or t_failed or t_lost:
+            print(f"timeout: posteados={len(t_posted)} fallidos={len(t_failed)} "
+                  f"perdidas={len(t_lost)}")
+        timeout_lost = len(t_lost)
     for acct in args.account or DEFAULT_ACCOUNTS:
-        run(acct, args.folder, args, state, token, summary, qentries)
-    if qentries is not None:
+        run(acct, args.folder, args, state, token, summary,
+            qentries if defer_on else None)
+    if defer_on and qentries is not None:
         save_pending(args.pending, qentries)
     if not args.dry_run:
         state["rejects"] = (state.get("rejects", [])
@@ -1249,7 +1293,7 @@ def main(argv=None):
     if summary["deferred"]:
         print("en-cola: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(summary["deferred"].items())))
-    return 0
+    return 1 if timeout_lost else 0
 
 
 if __name__ == "__main__":

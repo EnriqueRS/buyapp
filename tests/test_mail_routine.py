@@ -785,7 +785,9 @@ def test_pending_timeout_postea_solo_mayores_de_6h(monkeypatch, tmp_path):
     assert restantes[0]["message_id"] == msgs2[0]["message_id"]
 
 
-def test_cola_ttl_24h_y_tope_50(monkeypatch, tmp_path):
+def test_cola_no_poda_al_cargar_y_tope_50(monkeypatch, tmp_path):
+    # N8: una entrada de 25 h sobrevive al load — no desaparece antes de que
+    # el timeout la postee o la cuente como perdida
     p = tmp_path / "pending.json"
     now = time.time()
     fresh = {"message_id": "<nueva@x.es>", "store": "x", "order_ref": "123456",
@@ -797,13 +799,128 @@ def test_cola_ttl_24h_y_tope_50(monkeypatch, tmp_path):
                                                 tz=timezone.utc).isoformat())
     mr.save_pending(p, [old, fresh])
     entries = mr.load_pending(p)
-    assert [e["message_id"] for e in entries] == ["<nueva@x.es>"]
-    # tope 50: se queda con las más recientes
-    many = [dict(fresh, message_id=f"<m{i}@x.es>",
-                 queued_at=datetime.fromtimestamp(now - 3600 + i,
-                                                  tz=timezone.utc).isoformat())
-            for i in range(55)]
-    mr.save_pending(p, many)
-    entries = mr.load_pending(p)
+    assert {e["message_id"] for e in entries} == {"<nueva@x.es>",
+                                                  "<vieja@x.es>"}
+    # el tope 50 se aplica en el enqueue (load/save ya no podan)
+    entries = []
+    for i in range(55):
+        entries = mr.enqueue_pending(
+            entries, {"message_id": f"<m{i}@x.es>", "store": "x",
+                      "order_ref": str(i),
+                      "received_at": "2026-12-04T00:00:00+00:00"},
+            "falta_importe", "")
     assert len(entries) == 50
-    assert entries[-1]["message_id"] == "<m54@x.es>"
+    assert entries[-1]["message_id"] == "<m54@x.es>"   # se queda la más nueva
+    assert entries[0]["message_id"] == "<m5@x.es>"
+
+
+def test_timeout_automatico_25h_se_postea(monkeypatch, tmp_path, capsys):
+    # N8: run normal con una entrada de 25 h en la cola → se postea tal cual
+    # al inicio del run; no desaparece sin postearse
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    entries = mr.load_pending(tmp_path / "pending.json")
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=25)).isoformat()
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--account", "c", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == m["message_id"]
+    assert "total" not in posted[0]            # se postea tal cual
+    assert mr.load_pending(tmp_path / "pending.json") == []
+    out = capsys.readouterr().out
+    assert "timeout: posteados=1" in out
+
+
+def test_timeout_25h_post_fallido_cuenta_como_perdida(monkeypatch, tmp_path,
+                                                     capsys):
+    # N8: >24 h y no poder postearse → cuenta como 'perdida' en el resumen,
+    # rc≠0 y la entrada NO se borra en silencio
+    def fake_post(token, msgs):
+        return None, "network_fail"
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    entries = mr.load_pending(tmp_path / "pending.json")
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=25)).isoformat()
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--account", "c", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 1                              # perdida → rc≠0
+    out = capsys.readouterr().out
+    assert "perdidas=1" in out
+    # la entrada se mantiene en la cola hasta resolverla
+    assert [e["message_id"]
+            for e in mr.load_pending(tmp_path / "pending.json")] == \
+        [m["message_id"]]
+
+
+def test_timeout_subcomando_25h_fallido_rc1(monkeypatch, tmp_path, capsys):
+    # --pending-timeout sigue el mismo criterio: perdida → rc≠0
+    def fake_post(token, msgs):
+        return None, "http400"
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    entries = [{"message_id": "<v@x.es>", "store": "x", "order_ref": "1",
+                "received_at": "2026-12-04T00:00:00+00:00", "text": "",
+                "intentos": 0, "reason": "falta_importe", "msg": {},
+                "queued_at": (datetime.now(timezone.utc)
+                              - timedelta(hours=25)).isoformat()}]
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--pending-timeout", "--account", "c",
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 1
+    assert "perdidas=1" in capsys.readouterr().out
+
+
+def test_validate_proposal_enteros_enormes_no_reventan():
+    # N9: enteros JSON enormes (10^400) se rechazan, no revientan float()
+    entry = {"message_id": "<g@x.es>", "msg": {"store": "x"}}
+    msg, err = mr.validate_proposal(
+        entry, {"message_id": "<g@x.es>", "total": 10 ** 400})
+    assert msg is None and err and "total" in err
+    msg, err = mr.validate_proposal(
+        entry, {"message_id": "<g@x.es>",
+                "items": [{"name": "X", "quantity": 10 ** 400}]})
+    assert msg is None and err and "items" in err
+    msg, err = mr.validate_proposal(
+        entry, {"message_id": "<g@x.es>",
+                "items": [{"name": "X", "quantity": 1, "price": 10 ** 400}]})
+    assert msg is None and err and "items" in err
+    msg, err = mr.validate_proposal(
+        entry, {"message_id": "<g@x.es>", "total": float("1e400")})
+    assert msg is None and err and "total" in err   # inf → no finito
+
+
+def test_pending_apply_entero_enorme_rechaza_sin_reventar(monkeypatch,
+                                                          tmp_path):
+    # N9 integración: propuesta con total 10^400 → rechazada, suma intento
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"],
+                               "total": 10 ** 400})
+    assert rc == 1
+    assert posted == []
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["intentos"] == 1

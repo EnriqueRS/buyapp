@@ -16,11 +16,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   artículos de Amazon tomados del asunto entrecomillado.
 - Cola de espera LLM en la rutina de correo: tienda+ref extraídas pero falta
   importe o artículos → el correo no se postea y entra en
-  `~/.local/state/buyapp/pending.json` (600, TTL 24 h, máx. 50, texto ≤20 KB)
-  con motivo `falta_importe`/`falta_articulos`. Nuevos `--pending-list`,
-  `--pending-apply` (propuesta LLM validada con las reglas del ingest; a los 3
-  intentos inválidos se postea tal cual) y `--pending-timeout` (a las 6 h se
-  postea sin esperar al LLM); `--no-defer` desactiva la cola.
+  `~/.local/state/buyapp/pending.json` (600, máx. 50, texto ≤20 KB) con motivo
+  `falta_importe`/`falta_articulos`. Nuevos `--pending-list`, `--pending-apply`
+  (propuesta LLM validada con las reglas del ingest; a los 3 intentos inválidos
+  se postea tal cual; enteros JSON enormes como 10^400 se rechazan sin reventar)
+  y `--pending-timeout`; `--no-defer` desactiva la cola.
 - Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
   (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
   con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en
@@ -57,6 +57,17 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Cola de espera (N8): el TTL de 24 h se aplicaba al cargar/guardar la cola y
+  borraba entradas antes de que el timeout las postee — como el cursor del
+  buzón ya había avanzado, el correo se perdía para siempre. La cola ya no
+  poda al cargar; el tope de 50 se aplica en el enqueue. El timeout corre
+  automático al inicio de cada run (además de `--pending-timeout` a mano):
+  >6 h se postea tal cual; >24 h sin poder postearse cuenta como `perdida`
+  en el resumen, da rc≠0 y la entrada se mantiene — nunca se borra en
+  silencio.
+- Cola de espera (N9): un entero JSON enorme (p. ej. `10^400` en `total` o
+  `quantity`) reventaba `float()` con `OverflowError` sin capturar en la
+  validación de propuestas; ahora se captura y la propuesta se rechaza.
 - Parser de la rutina — precio en la línea siguiente (segundo caso real de
   tienda de regalos): «Nombre xN   | \n5.91 EUR» — el precio va en la línea
   posterior a nombre+cantidad, así que la variante de una línea no casaba y
