@@ -110,8 +110,8 @@ REF_AMAZON = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
 REF_KW = re.compile(
     r"(?:pedidos?\b|orders?\b|order\s*(?:id|number|#)|n[ºo°#]\s*(?:de\s+pedido)?"
     r"|num\.?\s*(?:de\s+)?pedido|referencia|ref\.?)[ \t:>#ºo]*"
-    r"([A-Za-z0-9][A-Za-z0-9_\-]{5,19})\b", re.I)
-ALNUM_TOK = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_\-]{5,19}\b")
+    r"([A-Za-z0-9][A-Za-z0-9_\-/]{5,19})\b", re.I)
+ALNUM_TOK = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_\-/]{5,19}\b")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # --- extracción best-effort (no inventar: si no, campo ausente) ---
@@ -268,8 +268,8 @@ def clean_ref(tok: str) -> str:
     tok = tok.strip().strip("-_/")
     if not (4 <= len(tok) <= 100):
         return ""
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]*", tok):
-        return ""                                    # {, }, ;, @, ., /… fuera
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-/]*", tok):
+        return ""                                    # {, }, ;, @, .… fuera; la / vale (N16)
     if not any(c.isdigit() for c in tok):
         return ""                                    # sin dígitos: palabra suelta
     if ISO_DATE.fullmatch(tok):

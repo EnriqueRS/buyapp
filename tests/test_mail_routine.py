@@ -203,6 +203,43 @@ def test_clean_ref_rechaza_basura():
         assert mr.clean_ref(good) == good, good
 
 
+def test_ref_con_barra_no_se_trunca():
+    # N16 (Security, medio): una referencia con barra ('ABC123/456') se truncaba
+    # en la '/' y creaba un pedido fantasma con la ref parcial. El patrón de ref
+    # y el limpiador ahora admiten '/'; las refs de otras tiendas (numéricas,
+    # alfanuméricas, con guiones) no cambian.
+    assert mr.clean_ref("ABC123/456") == "ABC123/456"
+    assert mr.clean_ref("ABC/123/456") == "ABC/123/456"
+    # no-regresión: refs sin barra siguen intactas
+    assert mr.clean_ref("402-1234567-1234567") == "402-1234567-1234567"
+    assert mr.clean_ref("SHEIN2026120400789") == "SHEIN2026120400789"
+    assert mr.clean_ref("810293847566") == "810293847566"
+    # find_refs captura la ref completa desde el asunto (ref sintética)
+    refs, _n = mr.find_refs("tienda-demo", "Gracias por tu pedido ABC123/456",
+                            "Gracias por tu pedido ABC123/456. Total: 30,14 EUR.")
+    assert refs == ["ABC123/456"]
+
+
+def test_build_messages_ref_con_barra():
+    # integración: la ref con barra sale COMPLETA, no truncada (N16).
+    body = ("Hola,\nGracias por tu pedido ABC123/456.\n"
+            "1 x Producto demo\nTotal: 30,14 EUR\n")
+    raw = mail("Gracias por tu pedido ABC123/456",
+               "Tienda Demo <pedidos@tienda-demo.es>", "<td-slash@tienda-demo.es>",
+               "Thu, 27 Nov 2026 10:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None and len(msgs) == 1
+    assert msgs[0]["order_ref"] == "ABC123/456"
+    # doble barra también
+    body2 = "Pedido ABC/123/456 confirmado.\nTotal: 12,00 EUR\n"
+    raw2 = mail("Tu pedido ABC/123/456", "Tienda Demo <pedidos@tienda-demo.es>",
+                "<td-slash2@tienda-demo.es>", "Thu, 27 Nov 2026 10:00:00 +0100",
+                body=body2)
+    msgs2, drop2 = mr.build_messages(raw2)
+    assert drop2 is None and len(msgs2) == 1
+    assert msgs2[0]["order_ref"] == "ABC/123/456"
+
+
 def test_norm_amount():
     assert mr.norm_amount("59,90") == 59.9
     assert mr.norm_amount("1.234,56") == 1234.56

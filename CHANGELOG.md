@@ -69,6 +69,14 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Extracción de referencia de pedido (N16, Security, medio): una ref con barra
+  (p.ej. `ABC123/456`) se truncaba en la `/` porque ni el patrón de captura
+  (`REF_KW`/`ALNUM_TOK`) ni el limpiador (`clean_ref`) admitían `/`. El token se
+  cortaba y se creaba un pedido fantasma con la ref parcial. Ahora la `/` se
+  admite en los tres puntos y la ref sale completa. Las refs de otras tiendas no
+  cambian: numéricas (`810293847566`), alfanuméricas (`SHEIN2026120400789`) y con
+  guiones (`402-1234567-1234567`); los falsos positivos (fechas `2026-12-04`,
+  medidas `12-3`/`2.500`, `http:`) siguen fuera.
 - `NEG_DELIVERY_RE` (N15, Security, bajo): la errata 'no ha sid entregado'
   (sin la 'o' de 'sido') no se descontaba y se leía como entrega hecha. La
   alternativa pasa de `ha sid[oa]` a `ha sid(?:o|a)?`, así la errata se descuenta
