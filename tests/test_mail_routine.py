@@ -924,3 +924,125 @@ def test_pending_apply_entero_enorme_rechaza_sin_reventar(monkeypatch,
     assert posted == []
     e = mr.load_pending(tmp_path / "pending.json")[0]
     assert e["intentos"] == 1
+
+
+def _cap_msg(i):
+    return {"message_id": f"<cap-{i}@x.es>", "store": "tienda-demo",
+            "order_ref": f"QW{100000000 + i}",
+            "received_at": "2026-12-04T00:00:00+00:00"}
+
+
+def test_cap_cola_api_sano_postea_la_mas_vieja():
+    # N10: cola llena (50) + correo nuevo → la más vieja se postea tal cual
+    # y sale de la cola; contador cap posteados; nunca descarte silencioso
+    posted = []
+
+    def fake_post(msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    entries = []
+    for i in range(50):
+        entries = mr.enqueue_pending(entries, _cap_msg(i),
+                                     "falta_importe", "texto")
+    assert len(entries) == 50
+    cap = {"posteados": [], "perdidas": []}
+    entries = mr.enqueue_pending(entries, _cap_msg(50), "falta_importe",
+                                 "texto", post_fn=fake_post, cap_stats=cap)
+    assert len(entries) == 50
+    mids = {e["message_id"] for e in entries}
+    assert "<cap-0@x.es>" not in mids          # la más vieja fuera
+    assert "<cap-50@x.es>" in mids             # el nuevo dentro
+    assert cap == {"posteados": ["<cap-0@x.es>"], "perdidas": []}
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == "<cap-0@x.es>"
+    assert "total" not in posted[0]            # tal cual, sin campos inventados
+
+
+def test_cap_cola_api_caido_cuenta_perdida():
+    # N10: post falla → la entrada se retira para liberar hueco pero cuenta
+    # como 'perdida' (rc≠0 aguas arriba); no desaparece sin contarse
+    def fail_post(msgs):
+        return None, "network_fail"
+
+    entries = []
+    for i in range(50):
+        entries = mr.enqueue_pending(entries, _cap_msg(i),
+                                     "falta_importe", "texto")
+    cap = {"posteados": [], "perdidas": []}
+    entries = mr.enqueue_pending(entries, _cap_msg(50), "falta_importe",
+                                 "texto", post_fn=fail_post, cap_stats=cap)
+    assert len(entries) == 50
+    mids = {e["message_id"] for e in entries}
+    assert "<cap-0@x.es>" not in mids
+    assert "<cap-50@x.es>" in mids
+    assert cap == {"posteados": [], "perdidas": ["<cap-0@x.es>"]}
+
+
+def _cap_raws(n):
+    """n correos aplazables distintos (tienda-demo, falta importe).
+    Las ids IMAP empiezan en 1: run() salta eid <= last_uid (inicial 0)."""
+    return {str(i + 1): mail(
+        f"Confirmación de pedido QW{100000000 + i}",
+        "Tienda Demo <pedidos@tienda-demo.es>", f"<cap-{i}@tienda-demo.es>",
+        "Wed, 02 Dec 2026 12:00:00 +0100",
+        body=f"Pedido QW{100000000 + i} confirmado.\n"
+             "Bola árbol Navidad redonda x1 | 5.91 EUR\n")
+        for i in range(n)}
+
+
+def test_run_cap_51_api_caido_rc1_y_contador(monkeypatch, tmp_path, capsys):
+    # N10 end-to-end: 51 correos aplazados + API caído → la más vieja no
+    # desaparece sin contarse: 'cap: posteados=0 perdidas=1' y rc=1; el
+    # resumen solo imprime contadores, nunca texto de correo
+    raws = _cap_raws(51)
+
+    def fail_post(token, msgs):
+        return None, "network_fail"
+
+    monkeypatch.setattr(mr, "post_batch", fail_post)
+    monkeypatch.setattr(mr, "list_ids",
+                        lambda a, f, s: [(int(i), False) for i in raws])
+    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
+    monkeypatch.setattr(mr, "restore_unseen", lambda a, f, e: True)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = mr.main(["--account", "cuenta-fake", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    out = capsys.readouterr().out
+    assert rc == 1                             # perdida del tope → rc≠0
+    assert "cap: posteados=0 perdidas=1" in out
+    assert "Pedido QW" not in out              # sin texto de correo
+    entries = mr.load_pending(tmp_path / "pending.json")
+    assert len(entries) == 50
+    mids = {e["message_id"] for e in entries}
+    assert "<cap-0@tienda-demo.es>" not in mids
+    assert "<cap-50@tienda-demo.es>" in mids
+
+
+def test_run_cap_51_api_sano_postea_la_mas_vieja(monkeypatch, tmp_path,
+                                                 capsys):
+    # N10 end-to-end con API sano: la más vieja se postea tal cual y sale de
+    # la cola; 'cap: posteados=1 perdidas=0' y rc=0
+    raws = _cap_raws(51)
+    posted = []
+
+    def ok_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", ok_post)
+    monkeypatch.setattr(mr, "list_ids",
+                        lambda a, f, s: [(int(i), False) for i in raws])
+    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
+    monkeypatch.setattr(mr, "restore_unseen", lambda a, f, e: True)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    rc = mr.main(["--account", "cuenta-fake", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "cap: posteados=1 perdidas=0" in out
+    assert any(p["message_id"] == "<cap-0@tienda-demo.es>" for p in posted)
+    assert all("total" not in p for p in posted)   # tal cual
+    entries = mr.load_pending(tmp_path / "pending.json")
+    assert len(entries) == 50
+    assert "<cap-0@tienda-demo.es>" not in {e["message_id"] for e in entries}

@@ -117,6 +117,12 @@ set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
     sin poder postearse, cuenta como `perdida` en el resumen, da rc≠0 y se
     mantiene en la cola — la cola nunca poda entradas al cargarlas, así que
     nada desaparece en silencio.
+  - Tope (N10): la cola guarda máx. 50 entradas. Al llenarse, la más vieja se
+    postea tal cual (mismo camino de respaldo que el timeout, sin campos
+    inventados); si el post falla y hay que liberar hueco, la entrada se
+    retira pero cuenta como `perdida` en el resumen (`cap: posteados=N
+    perdidas=M`, solo contadores) y el run devuelve rc≠0 — ningún descarte
+    silencioso.
   - `--no-defer`: desactiva la cola y postea directamente (el timeout
     automático sigue drenando lo que ya estuviera en cola; `--dry-run` nunca
     escribe la cola).

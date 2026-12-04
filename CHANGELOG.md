@@ -57,6 +57,13 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Cola de espera (N10): el tope del enqueue (50 entradas) descartaba las más
+  viejas sin postear ni contar (rc=0) — con la API caída y una ráfaga de más
+  de 50 correos aplazados se perdían correos en silencio. Ahora, al llenarse
+  la cola, la más vieja se postea tal cual (mismo camino de respaldo que el
+  timeout, sin campos inventados); si el post falla y hay que liberar hueco,
+  la entrada se retira pero cuenta como `perdida` en el resumen
+  (`cap: posteados=N perdidas=M`, solo contadores) y el run devuelve rc≠0.
 - Cola de espera (N8): el TTL de 24 h se aplicaba al cargar/guardar la cola y
   borraba entradas antes de que el timeout las postee — como el cursor del
   buzón ya había avanzado, el correo se perdía para siempre. La cola ya no

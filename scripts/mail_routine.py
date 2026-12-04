@@ -43,7 +43,8 @@ STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
 # (automático al inicio de cada run, o --pending-timeout) postea tal cual lo
 # que supera 6 h; lo que lleva >24 h sin poder postearse cuenta como
 # 'perdida' (rc≠0) y se mantiene en la cola — nunca se borra en silencio.
-# Tope de 50 entradas aplicado en el enqueue.
+# Tope de 50 entradas en el enqueue (N10): al llenarse, la más vieja se
+# postea tal cual; si el post falla se retira contándola 'perdida' (rc≠0).
 PENDING_DEFAULT = Path.home() / ".local/state/buyapp/pending.json"
 PENDING_TTL = 24 * 3600
 PENDING_MAX = 50
@@ -813,9 +814,17 @@ def _queued_text(raw, subject):
     return (str(subject or "") + "\n" + body)[:PENDING_TEXT_MAX]
 
 
-def enqueue_pending(entries, msg, reason, text, now=None):
+def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
+                    cap_stats=None):
     """Mete o refresca un correo en la cola. Si ya estaba, conserva queued_at
-    e intentos (las 6 h corren desde la primera vez)."""
+    e intentos (las 6 h corren desde la primera vez).
+
+    Tope (N10): al superar PENDING_MAX la entrada más vieja se postea tal cual
+    (post_fn, mismo camino de respaldo que el timeout, sin campos inventados);
+    si el post OK sale de la cola (cap_stats['posteados']) y si falla también
+    se retira pero cuenta como perdida (cap_stats['perdidas']) — nunca se
+    descarta en silencio. run() pasa siempre post_fn y cap_stats; sin ellos
+    (uso puro en tests) la más vieja se retira sin contar."""
     ts = datetime.fromtimestamp(now if now is not None else time.time(),
                                 tz=timezone.utc).isoformat()
     for e in entries:
@@ -832,10 +841,18 @@ def enqueue_pending(entries, msg, reason, text, now=None):
         "text": text[:PENDING_TEXT_MAX], "queued_at": ts, "intentos": 0,
         "reason": reason, "msg": msg,
     })
-    # tope PENDING_MAX en el enqueue (N8: load/save ya no podan)
-    if len(entries) > PENDING_MAX:
+    # tope PENDING_MAX en el enqueue (N8: load/save ya no podan; N10: el
+    # descarte del tope nunca es silencioso)
+    while len(entries) > PENDING_MAX:
         entries.sort(key=lambda e: str(e.get("queued_at") or ""))
-        del entries[:-PENDING_MAX]
+        old = entries.pop(0)
+        posted_ok = False
+        if post_fn is not None:
+            _, perr = post_fn([dict(old.get("msg") or _msg_from_entry(old))])
+            posted_ok = perr is None
+        if cap_stats is not None:
+            cap_stats["posteados" if posted_ok else "perdidas"].append(
+                old.get("message_id"))
     return entries
 
 
@@ -1110,8 +1127,12 @@ def run(account, folder, args, state, token, summary, qentries=None):
             # → no se postea todavía; el LLM (Doveworker) propone esos campos
             reason = defer_reason(m) if qentries is not None else None
             if reason:
+                cap = summary.setdefault(
+                    "cap", {"posteados": [], "perdidas": []})
                 enqueue_pending(qentries, m, reason,
-                                _queued_text(raw, m.get("subject", "")))
+                                _queued_text(raw, m.get("subject", "")),
+                                post_fn=lambda ms: post_batch(token, ms),
+                                cap_stats=cap)
                 summary["deferred"][reason] += 1
             else:
                 pending.append(m)
@@ -1293,7 +1314,12 @@ def main(argv=None):
     if summary["deferred"]:
         print("en-cola: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(summary["deferred"].items())))
-    return 1 if timeout_lost else 0
+    # N10: el tope de la cola nunca descarta en silencio — contador explícito
+    cap = summary.get("cap") or {"posteados": [], "perdidas": []}
+    if cap["posteados"] or cap["perdidas"]:
+        print(f"cap: posteados={len(cap['posteados'])} "
+              f"perdidas={len(cap['perdidas'])}")
+    return 1 if (timeout_lost or cap["perdidas"]) else 0
 
 
 if __name__ == "__main__":
