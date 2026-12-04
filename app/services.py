@@ -15,6 +15,17 @@ CANONICAL_STATUSES = (
 ACTIVE_STATUSES = ("confirmed", "preparing", "shipped", "out_for_delivery")
 TERMINAL_STATUSES = ("delivered", "cancelled", "returned")
 
+MAX_PAGE = 10000  # coto de paginación (Security N6): evita overflow de OFFSET
+
+
+def clamp_page(page) -> int:
+    """page ∈ [1, MAX_PAGE]; basura o desbordes caen a los extremos."""
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        return 1
+    return min(max(1, page), MAX_PAGE)
+
 STATUS_LABELS = {
     "confirmed": "Confirmado",
     "preparing": "Preparando",
@@ -444,7 +455,7 @@ def query_orders(conn, status=None, store=None, q=None, limit=None,
         total = conn.execute(
             f"SELECT count(*) AS c FROM orders o {wsql}", params,
         ).fetchone()["c"]
-        page = max(1, page or 1)
+        page = clamp_page(page or 1)
         offset = (page - 1) * per
         rows = conn.execute(
             "SELECT o.*, "

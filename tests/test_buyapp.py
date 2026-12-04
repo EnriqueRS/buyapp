@@ -409,6 +409,24 @@ def test_csrf_esquema_y_puerto_real(client, auth):
 
 # ---- CONTRACT v1: received_at obligatorio y piso de terminales ----
 
+def test_page_desbordante_sin_500(client, auth):
+    """Security N6: OFFSET gigante desbordaba bigint → 500."""
+    r = client.get("/api/orders", params={"store": TEST_STORE,
+                                          "page": "99999999999999999999"})
+    assert r.status_code == 200
+    j = r.json()
+    assert j["orders"] == [] and j["page"] == 10000 and j["total"] >= 0
+    r = client.get("/api/orders", params={"store": TEST_STORE, "page": -5})
+    assert r.status_code == 200 and r.json()["page"] == 1
+    h = client.get("/history", params={"page": "99999999999999999999"})
+    assert h.status_code == 200 and "página" in h.text
+    h2 = client.get("/history", params={"page": "abc"})
+    assert h2.status_code == 422  # no entero: validación de FastAPI, jamás 500
+    from app.services import clamp_page
+    assert clamp_page("99999999999999999999") == 10000
+    assert clamp_page(None) == 1 and clamp_page(0) == 1 and clamp_page(5) == 5
+
+
 def test_sin_received_at_rejectado_sin_tocar_nada(client, auth):
     r = client.post("/api/ingest", headers=auth, json={"messages": [
         msg("nr1", "X-NORECV", status="delivered",

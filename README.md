@@ -46,9 +46,10 @@ curl -s -X POST localhost:8510/api/ingest \
 - `GET /health` → `{"status":"ok"}` (comprueba BD)
 - `GET /api/orders?status=&store=&q=` · `GET /api/orders/{id}` (públicos, red local)
   - `GET /api/orders` gana `from`/`to` (`YYYY-MM-DD`, inclusivos sobre `placed_at` en
-    Europe/Madrid) y `page` (con `limit`, por defecto 50/página). En modo paginado
-    ordena `placed_at DESC NULLS LAST` y añade `total`, `page` y `pages` a la respuesta.
-    Sin esos parámetros el comportamiento no cambia.
+    Europe/Madrid) y `page` (con `limit`, por defecto 50/página).
+    En modo paginado ordena `placed_at DESC NULLS LAST` y añade `total`, `page` y `pages` a la respuesta.
+    Sin esos parámetros el comportamiento no cambia. `page` se acota a 1..10000: páginas
+    más allá del total devuelven lista vacía con `total`/`pages` correctos (nunca 500).
 - `GET /api/stats?from=&to=&store=` — periodo por defecto últimos 12 meses cerrados a
   hoy (tope 36 meses). Criterios: `spend` excluye `cancelled` y solo suma `total` no
   nulos; `avg_ticket = gasto / nº de pedidos no cancelados con total` (elección: el

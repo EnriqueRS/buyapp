@@ -26,6 +26,9 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
 
 ### Fixed
+- Paginación robusta (Security N6): `page` se acota a 1..10000 (`clamp_page`) en
+  `/api/orders` y `/history`; un `page` desbordante devolvía 500 por overflow del
+  OFFSET bigint. Fuera de rango → lista vacía con `total`/`pages` correctos.
 - `received_at` obligatorio en `/api/ingest` (CONTRACT v1): mensaje sin fecha →
   `rejected` ("falta received_at"), traiga status o no, sin tocar el pedido ni
   marcarlo como procesado. Antes un mensaje sin fecha saltaba el guard de
