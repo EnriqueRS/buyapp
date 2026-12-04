@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import math
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -120,13 +121,17 @@ def parse_money(value: Any) -> Decimal | None:
       derecha es el decimal; el otro agrupa de 3 en 3)
     - más de 2 decimales con separador único ("1,234", "12,3456", "1.234")
       o grupos de miles mal formados → None (ambiguo, no se adivina)
+    - NaN/±Infinity (literales que json.loads acepta) → None (Security N7):
+      NUMERIC NaN reventaba luego el encoder JSON de las listas (500 permanente)
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
         try:
             return Decimal(str(value)).quantize(Decimal("0.01"))
-        except InvalidOperation:
+        except (InvalidOperation, ValueError):
             return None
     s = str(value).strip().replace("\u00a0", "").replace(" ", "")
     if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):

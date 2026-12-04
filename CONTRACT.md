@@ -38,7 +38,7 @@ aportar **uno o varios** artículos.
 | `received_at` | ISO 8601 | **sí** | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§6). Sin ella la app rechaza el mensaje: un `status` sin fecha podría retroceder un pedido. |
 | `placed_at` | ISO 8601 | no | Fecha del pedido. |
 | `eta_date` | `YYYY-MM-DD` | no | Entrega estimada. |
-| `total` | número | no | Punto decimal, sin símbolo ni separador de miles: `59.90`. Si el correo trae `59,90`, convertir. La app rechaza los importes ambiguos (`1,234` no se sabe si son mil doscientos o uno y pico): mandarlo ya resuelto. |
+| `total` | número | no | Punto decimal, sin símbolo ni separador de miles: `59.90`. Si el correo trae `59,90`, convertir. La app rechaza los importes ambiguos (`1,234` no se sabe si son mil doscientos o uno y pico): mandarlo ya resuelto. Debe ser un número **finito**: `NaN`/`±Infinity` (literales que algunos JSON producen) no son importes y la app los descarta como ausentes — nunca se guardan ni devuelven (Security N7). |
 | `currency` | string(3) | no | ISO 4217. Por defecto `EUR` si se omite. |
 | `carrier` | string ≤100 | no | Transportista legible (`SEUR`, `Correos`, `MRW`, `Amazon Logistics`). |
 | `tracking_number` | string ≤100 | no | |
@@ -58,7 +58,7 @@ entero (`rejected` con `reason`); por eso la rutina debe truncar `title`/nombres
 
 - `name` obligatorio dentro del artículo, ≤500.
 - `quantity` entero ≥1, por defecto 1.
-- `unit_price` opcional, número con punto decimal.
+- `unit_price` opcional, número con punto decimal; finito como `total` (NaN/±Infinity se descartan).
 - `image_url` opcional, solo http/https y ≤2048; hoy no se renderiza.
 - `items` **presente y no vacío** sustituye la lista completa del pedido. Si no se manda o
   va vacío, los artículos ya guardados no se tocan.

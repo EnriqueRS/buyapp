@@ -427,6 +427,64 @@ def test_page_desbordante_sin_500(client, auth):
     assert clamp_page(None) == 1 and clamp_page(0) == 1 and clamp_page(5) == 5
 
 
+def test_importes_no_finitos_no_rompen_nada(client, auth):
+    """Security N7: total NaN y unit_price ±inf no deben llegar a la BD ni al JSON."""
+    from decimal import Decimal as D
+
+    from app.services import parse_money
+    from conftest import MID_PREFIX
+    assert parse_money(float("nan")) is None
+    assert parse_money(float("inf")) is None
+    assert parse_money(float("-inf")) is None
+    assert parse_money(D("59.90")) == D("59.90")  # Decimal sigue igual
+    assert parse_money(3) == D("3.00") and parse_money(0.5) == D("0.50")
+
+    body = ('{"messages":[{"message_id":"%s","store":"%s","order_ref":"X-NAN",'
+            '"status":"confirmed","received_at":"2026-12-04T12:00:00Z",'
+            '"total": NaN,'
+            '"items":[{"name":"nano","quantity":1,"unit_price": NaN},'
+            '{"name":"infa","quantity":1,"unit_price": Infinity},'
+            '{"name":"ok","quantity":2,"unit_price":9.99}]}]}'
+            % (MID_PREFIX + "n7a", TEST_STORE))
+    # content crudo: json.loads del servidor SÍ acepta los literales NaN/Infinity
+    # (httpx se niega a serializarlos), igual que el curl del repro real
+    r = client.post("/api/ingest",
+                    headers={**auth, "Content-Type": "application/json"},
+                    content=body.encode()).json()["results"][0]
+    assert r["action"] == "created"  # el mensaje se procesa; los NaN se descartan
+    o = client.get(f"/api/orders/{r['order_id']}").json()
+    assert o["total"] is None
+    prices = {it["name"]: it["unit_price"] for it in o["items"]}
+    assert prices["nano"] is None and prices["infa"] is None
+    assert D(str(prices["ok"])) == D("9.99")
+
+    # un total posterior sí entra (el NaN no "reserva" el campo)
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("n7b", "X-NAN", total=19.99,
+            received_at="2026-12-04T13:00:00Z")]}).json()["results"][0]
+    assert r2["action"] == "updated"
+    assert client.get(f"/api/orders/{r['order_id']}").json()["total"] == 19.99
+
+    # regresión: el encoder nunca ve NaN — todas las vistas responden 200
+    for path in ("/api/orders", "/api/stats", "/history", "/stats"):
+        assert client.get(path).status_code == 200, path
+    # y en la BD no queda ningún NUMERIC NaN
+    from app import db
+    with db.pool.connection() as conn:
+        bad = ("(%s = 'NaN'::numeric OR %s = 'Infinity'::numeric "
+               "OR %s = '-Infinity'::numeric)")
+        n = conn.execute(
+            f"SELECT count(*) AS c FROM orders "
+            f"WHERE total IS NOT NULL AND {bad % ('total', 'total', 'total')}"
+        ).fetchone()["c"]
+        m = conn.execute(
+            f"SELECT count(*) AS c FROM order_items "
+            f"WHERE unit_price IS NOT NULL "
+            f"AND {bad % ('unit_price', 'unit_price', 'unit_price')}"
+        ).fetchone()["c"]
+    assert n == 0 and m == 0
+
+
 def test_sin_received_at_rejectado_sin_tocar_nada(client, auth):
     r = client.post("/api/ingest", headers=auth, json={"messages": [
         msg("nr1", "X-NORECV", status="delivered",

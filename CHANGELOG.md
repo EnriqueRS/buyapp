@@ -26,6 +26,10 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
 
 ### Fixed
+- Importes no finitos (Security N7): `total`/`unit_price` con `NaN` o
+  `±Infinity` (literales JSON) se descartan como ausentes en lugar de
+  guardarse; un NUMERIC NaN en BD rompía el encoder JSON de `/api/orders`
+  (500 permanente). Único origen de los Decimales del JSON: `parse_money`.
 - Paginación robusta (Security N6): `page` se acota a 1..10000 (`clamp_page`) en
   `/api/orders` y `/history`; un `page` desbordante devolvía 500 por overflow del
   OFFSET bigint. Fuera de rango → lista vacía con `total`/`pages` correctos.
