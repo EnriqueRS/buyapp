@@ -57,6 +57,16 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Parser de la rutina — precio en la línea siguiente (segundo caso real de
+  tienda de regalos): «Nombre xN   | \n5.91 EUR» — el precio va en la línea
+  posterior a nombre+cantidad, así que la variante de una línea no casaba y
+  `items` salía vacío. Nueva `ITEM_NAME_QTY_NEXT_RE`: una sola línea de
+  separación y la línea del precio debe contener solo la cifra (moneda
+  opcional), por lo que «Total carrito: 5.91» no genera ítems falsos; la
+  variante de una línea ya no duplica la entrada sin precio. `_body_text`
+  normaliza NBSP (`\xa0` → espacio) para que «5.91\xa0EUR» se lea como
+  «5.91 EUR». Test con el patrón exacto del correo real (tienda/ref
+  sintéticas).
 - Parser de la rutina — total e ítems (caso real de tienda de regalos
   promocionales): `total` ya no toma la primera aparición de «total», sino la de
   mayor prioridad (pagado/a pagar > importe/pedido/factura > total simple >

@@ -148,6 +148,16 @@ ITEM_NAME_QTY_RE = re.compile(
     r"^[ \t]*(.{3,300}?)[ \t]+[xX×][ \t]*(\d{1,2})[ \t]*"
     r"(?:(?:\||-)[ \t]*(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})(?:[ \t]*(?:€|EUR|USD|\$))?)?"
     r"[ \t]*$", re.M | re.I)
+# Variante multi-línea (correo real de tienda de regalos): el precio va en la
+# línea siguiente a 'Nombre xN' con '|' o solo: 'Nombre x1   | \n5.91 EUR'.
+# Una sola línea de separación y la línea del precio debe contener SOLO la
+# cifra (moneda opcional), así 'Total carrito: 5.91' nunca casa: no lleva
+# 'xN' y no es una línea de precio a secas. Mismo criterio ReDoS (B1):
+# anclas ^$ con [ \t], sin \s.
+ITEM_NAME_QTY_NEXT_RE = re.compile(
+    r"^[ \t]*(.{3,300}?)[ \t]+[xX×][ \t]*(\d{1,2})[ \t]*(?:\||-)?[ \t]*"
+    r"\n[ \t]*(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})[ \t]*(?:€|EUR|USD|\$)?[ \t]*$",
+    re.M | re.I)
 
 ES_MONTHS = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5,
              "junio": 6, "julio": 7, "agosto": 8, "septiembre": 9,
@@ -445,10 +455,26 @@ def _items_generic(body):
         out.append(it)
     if out:
         return out[:20]
-    # Orden inverso: "Nombre xN [| precio]" (cantidad tras el nombre).
+    # Orden inverso: "Nombre xN [| precio]" (cantidad tras el nombre). Primero
+    # la variante con el precio en la línea siguiente (lleva precio); la de una
+    # línea vería esa misma entrada sin precio, así que no la repite.
+    rev_keys = set()
+    for m in ITEM_NAME_QTY_NEXT_RE.finditer(body):
+        name = _clean_name(m.group(1))
+        if not name:
+            continue
+        qty = max(1, int(m.group(2)))
+        rev_keys.add((name.casefold(), qty))
+        it = {"name": name, "quantity": qty}
+        price = norm_amount(m.group(3))
+        if price:
+            it["unit_price"] = price
+        out.append(it)
     for m in ITEM_NAME_QTY_RE.finditer(body):
         name = _clean_name(m.group(1))
         if not name:
+            continue
+        if (name.casefold(), int(m.group(2))) in rev_keys:
             continue
         it = {"name": name, "quantity": max(1, int(m.group(2)))}
         if m.group(3):
@@ -700,12 +726,14 @@ def _body_text(msg):
                 c = c[:400_000]
             if "<" in c:
                 c = _unescape(_strip_html(c))
-        return c
+            # NBSP → espacio: los correos reales traen '5.91\xa0EUR' y los
+            # patrones de importe/artículos usan [ \t].
+            return c.replace("\xa0", " ")
     except Exception:
         for part in msg.walk():
             if part.get_content_type() == "text/plain":
                 try:
-                    return str(part.get_content())
+                    return str(part.get_content()).replace("\xa0", " ")
                 except Exception:
                     pass
     return ""

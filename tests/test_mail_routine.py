@@ -293,6 +293,33 @@ def test_tienda_regalos_total_pagado_e_item_inverso():
                            "quantity": 1, "unit_price": 5.91}]
 
 
+def test_tienda_regalos_precio_en_linea_siguiente_nbsp():
+    # patrón exacto del correo real (tienda y ref sintéticas): el precio NO va
+    # en la línea del nombre sino en la siguiente, tras '|' y con NBSP:
+    # 'Nombre x1   | \n5.91\xa0EUR'. El NBSP se normaliza a espacio y el item
+    # sale con precio; 'Total carrito: 5.91' no debe generar item falso y el
+    # importe sigue siendo el PAGADO (10.86), no el carrito.
+    body = ("Pedido WX99887777 confirmado.\n"
+            "Bola árbol Navidad redonda x1   | \n5.91\xa0EUR\n"
+            "Total precios:\n"
+            "Total carrito: 5.91 EUR\n"
+            "Otros cargos: 0.0 EUR\n"
+            "Gastos de envío: 4.95 EUR\n"
+            "Total pagado: 10.86 EUR\n")
+    raw = mail("Confirmación de pedido WX99887777",
+               "Tienda Demo <pedidos@tienda-demo.es>", "<td-2@tienda-demo.es>",
+               "Wed, 02 Dec 2026 12:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    m = msgs[0]
+    assert m["store"] == "tienda-demo"
+    assert m["order_ref"] == "WX99887777"
+    assert m["total"] == 10.86          # pagado, no el carrito (5.91)
+    assert m["items"] == [{"name": "Bola árbol Navidad redonda",
+                           "quantity": 1, "unit_price": 5.91}]
+    assert not any("carrito" in i["name"].lower() for i in m["items"])
+
+
 def test_sheinnotice_mapea_a_shein():
     # caso real visto en el buzón: SHEIN envía desde sheinnotice.com
     body = "Número de pedido: GSO9ZZ0000ZZZ01\nTu pedido ha sido enviado"
