@@ -5,6 +5,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `AGENT_BRIEF.md`: brief en imperativo y autocontenido para el agente que ejecuta la
+  rutina de correo (mismo alcance que `CONTRACT.md`, en órdenes y checklist).
 - Implementación inicial de buyapp: API FastAPI (`/api/ingest` idempotente,
   `/api/orders`, `/health`), dashboard Jinja2 en español con tema oscuro,
   esquema SQL idempotente aplicado al arrancar, Dockerfile + compose con
