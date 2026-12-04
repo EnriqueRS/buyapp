@@ -215,6 +215,10 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
   bandeja, la fecha de ejecución, el asunto (se repite), ni un contador propio.
 - Un correo **reenviado** por un filtro tiene un `Message-ID` nuevo: se trata como correo
   nuevo. Por eso la rutina no debe reenviarse correos a sí misma ni duplicar la bandeja.
+- El `message_id` se muestra en el detalle del pedido (desplegable «Correo de origen»),
+  así que **nunca debe construirse a partir de la dirección del usuario** ni
+  contenerla. Si la rutina genera uno propio en vez de usar la cabecera, usa un hash estable
+  del correo (SHA-256), no `usuario@dominio`.
 
 ### 9.2 Qué hace la app si se repite
 

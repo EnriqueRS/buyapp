@@ -162,6 +162,8 @@ Reglas de relleno:
 - Un correo con **dos pedidos distintos** son **dos** mensajes, con `<id>#1` y `<id>#2`.
 - Un correo reenviado por un filtro tiene id nuevo y se trata como nuevo: no te reenvíes
   correos a ti mismo.
+- El `message_id` se ve en la interfaz. **Nunca** lo construyas con la dirección del usuario
+  ni lo hagas contenerla; si generas uno propio, usa un hash SHA-256 del correo.
 
 ## 6. Estados y fuera de secuencia
 
