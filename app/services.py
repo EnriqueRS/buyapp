@@ -104,19 +104,22 @@ def parse_date(value: Any) -> dt.date | None:
 def parse_money(value: Any) -> Decimal | None:
     """Importes con punto o coma decimal (QA 2026-12-04).
 
-    - "59,90" → 59.90 (coma como decimal cuando no hay punto)
+    - "59,90" → 59.90 (coma como decimal cuando no hay punto y ≤2 dígitos)
     - "1.234,56" → 1234.56 y "1,234.56" → 1234.56 (el separador más a la
       derecha es el decimal; el otro agrupa de 3 en 3)
-    - grupos de miles mal formados o texto sin dígitos → None (campo ausente)
+    - más de 2 decimales con separador único ("1,234", "12,3456", "1.234")
+      o grupos de miles mal formados → None (ambiguo, no se adivina)
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        s = str(value)
-    else:
-        s = str(value).strip().replace("\u00a0", "").replace(" ", "")
-        if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):
+        try:
+            return Decimal(str(value)).quantize(Decimal("0.01"))
+        except InvalidOperation:
             return None
+    s = str(value).strip().replace("\u00a0", "").replace(" ", "")
+    if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):
+        return None
     has_c, has_d = "," in s, "." in s
     if has_c and has_d:
         dec = "," if s.rfind(",") > s.rfind(".") else "."
@@ -134,7 +137,9 @@ def parse_money(value: Any) -> Decimal | None:
     elif has_c:
         groups = s.split(",")
         if len(groups) == 2:
-            s = groups[0] + "." + groups[1]  # coma decimal
+            if len(groups[1]) > 2:
+                return None  # "1,234": ambiguo (¿1.234 o mil doscientos?), no se adivina
+            s = groups[0] + "." + groups[1]  # coma decimal (≤2 dígitos)
         elif not (1 <= len(groups[0].lstrip("-")) <= 3
                   and all(len(g) == 3 and g.isdigit() for g in groups[1:])):
             return None  # "1,23,456"
@@ -144,6 +149,8 @@ def parse_money(value: Any) -> Decimal | None:
             return None
     elif has_d:
         groups = s.split(".")
+        if len(groups) == 2 and len(groups[1]) > 2:
+            return None  # "1.234": ambiguo como miles, no se adivina
         if len(groups) > 2 and not (1 <= len(groups[0].lstrip("-")) <= 3
                                     and all(len(g) == 3 for g in groups[1:])):
             return None  # "12.345.67"

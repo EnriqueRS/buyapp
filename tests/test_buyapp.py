@@ -251,6 +251,12 @@ def test_parse_money_formatos():
     assert parse_money(59.9) == Decimal("59.90")
     assert parse_money("59.90") == Decimal("59.90")
     assert parse_money("") is None and parse_money(None) is None
+    # QA 2026-12-04: ambigüos de >2 decimales con separador único se rechazan
+    assert parse_money("1,234") is None, "¿1.234 o mil doscientos? no se adivina"
+    assert parse_money("12,3456") is None
+    assert parse_money("1.234") is None
+    assert parse_money("0") == Decimal("0.00")
+    assert parse_money(0) == Decimal("0.00")
 
 
 def test_total_coma_en_ingest(client, auth):

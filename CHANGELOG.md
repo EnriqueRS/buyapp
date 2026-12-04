@@ -33,6 +33,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 - Piso de estados terminales: desde `delivered`/`cancelled`/`returned` el ingest
   solo acepta `returned`; ningún correo (aunque sea de fecha futura) reactiva a
   estados intermedios. El PATCH manual sigue siendo override libre.
+- `parse_money`: separador único con más de 2 decimales (`"1,234"`, `"12,3456"`,
+  `"1.234"`) ahora se rechaza como ambiguo en lugar de adivinarlo.
 - Regresión de estado por correos fuera de orden (QA): guard de monotonía en
   ingest — mensajes anteriores al último evento no cambian estado, no crean
   evento, no reemplazan artículos y solo rellenan campos vacíos.
