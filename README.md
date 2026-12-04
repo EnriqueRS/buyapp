@@ -20,6 +20,7 @@ En el host: `http://localhost:8510` (dashboard) y `http://localhost:8510/health`
 |---|---|
 | `POSTGRES_HOST/PORT/DB/USER/PASSWORD` | conexión a la base `buyapp` del contenedor `postgres` |
 | `INGEST_TOKEN` | bearer para `POST /api/ingest` y `PATCH /api/orders/{id}` |
+| `MAIL_ACCOUNTS` | cuentas de himalaya para la rutina (lista separada por comas; los nombres reales no van en el repo) |
 | `APP_PORT` | puerto publicado en el host (8510) |
 
 ## Ingest (curl)
@@ -80,16 +81,20 @@ curl -s -X POST localhost:8510/api/ingest \
 
 ## Rutina de correo (`scripts/mail_routine.py`)
 
-Lee INBOX con `himalaya` (cuentas `gmail` y `gmail-work`) y envía a `POST /api/ingest`
+Lee INBOX con `himalaya` y envía a `POST /api/ingest`
 solo lo que pasa el filtro del CONTRACT v2 (§5). Corre en el host con `python3`
-(3.12+, solo stdlib); el token se lee del entorno (`INGEST_TOKEN`), nunca del código.
+(3.12+, solo stdlib); el token se lee del entorno (`INGEST_TOKEN`), nunca del
+código. Las cuentas de himalaya **no se escriben en el repo**: define
+`MAIL_ACCOUNTS=c1,c2` (p. ej. en `/docker/buyapp/.env`, que está en
+`.gitignore`, o en el entorno del planificador).
 
 ```bash
-python3 scripts/mail_routine.py --dry-run --account gmail --limit 20   # sin enviar
-INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300              # real
+python3 scripts/mail_routine.py --dry-run --account <cuenta> --limit 20  # sin enviar
+set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
 ```
 
-- Flags: `--account` (repetible), `--dry-run` (imprime lo que enviaría; no avanza el
+- Flags: `--account` (repetible; sin él se usa `MAIL_ACCOUNTS`, y si no está,
+  `personal,work`), `--dry-run` (imprime lo que enviaría; no avanza el
   cursor ni toca la BD), `--limit` (máx. correos leídos, por defecto 200), `--budget`
   (segundos por ejecución), `--window-days`, `--fresh` (ignora cursor), `--state`
   (por defecto `~/.local/state/buyapp/routine_state.json`).

@@ -7,8 +7,8 @@ tests; capa live (himalaya/HTTP/cursor) solo se usa desde main().
 Nunca escribe en Postgres; el token se lee del entorno y no se imprime.
 
 Uso:
-    python3 scripts/mail_routine.py --dry-run --account gmail --limit 20
-    INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300
+    python3 scripts/mail_routine.py --dry-run --account <cuenta> --limit 20
+    MAIL_ACCOUNTS=c1,c2 INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300
 """
 from __future__ import annotations
 
@@ -34,7 +34,16 @@ API = os.environ.get("BUYAPP_API", "http://127.0.0.1:8510/api/ingest")
 BATCH = 50
 TIMEOUT = 30
 STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
-DEFAULT_ACCOUNTS = ["gmail", "gmail-work"]
+# Cuentas de himalaya: fuera del repo (los nombres reales van en MAIL_ACCOUNTS,
+# p. ej. en /docker/buyapp/.env que está en .gitignore). El default genérico no
+# revela nada: Security 2026-12-04 pidió no filtrar el apellido del usuario.
+def _default_accounts():
+    accts = [a.strip() for a in os.environ.get("MAIL_ACCOUNTS", "").split(",")
+             if a.strip()]
+    return accts or ["personal", "work"]
+
+
+DEFAULT_ACCOUNTS = _default_accounts()
 
 # --- dominio → tienda (CONTRACT §5.1; ampliar solo con correos reales) ---
 KNOWN = {
@@ -695,13 +704,14 @@ def list_ids(account, folder, since_iso):
 def restore_unseen(account, folder, eid):
     """message export marca el correo como LEÍDO (himalaya 1.2 no tiene modo
     read-only; Security M1). Devolvemos el estado UNREAD a los que no lo
-    estaban; best-effort, el fallo no interrumpe la rutina."""
+    estaban; best-effort (Security 2: el returncode MANDA — un rc!=0 es
+    fallo real y debe contar en 'seen-sin-restaurar', no fingir éxito)."""
     try:
-        subprocess.run(
+        p = subprocess.run(
             ["himalaya", "flag", "remove", "-a", account, "--folder", folder,
              str(eid), "seen"],
             capture_output=True, timeout=60)
-        return True
+        return p.returncode == 0
     except Exception:
         return False
 
@@ -813,8 +823,9 @@ def _flush(msgs, token, summary):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--account", action="append", choices=DEFAULT_ACCOUNTS,
-                    help="cuenta himalaya (repetible); por defecto las dos")
+    ap.add_argument("--account", action="append",
+                    help="cuenta himalaya (repetible); por defecto la lista de "
+                         "MAIL_ACCOUNTS (o 'personal,work' si no está definida)")
     ap.add_argument("--folder", default="INBOX")
     ap.add_argument("--dry-run", action="store_true",
                     help="no envía; imprime los mensajes que enviaría (JSON)")

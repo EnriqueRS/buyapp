@@ -355,6 +355,29 @@ def test_tienda_nueva_sin_auth_descartada():
     assert msgs == [] and drop == "no_auth"
 
 
+def test_restore_unseen_mira_returncode():
+    # Security 2: sin himalaya (contenedor de tests) o con cuenta/carpeta
+    # inexistentes no puede decir éxito: tiene que devolver False para que
+    # el resumen cuente 'seen-sin-restaurar'
+    assert mr.restore_unseen("cuenta-inexistente-zz", "NOEXISTE-9", 999999) is False
+
+
+def test_default_accounts_desde_entorno():
+    # Security 1: los nombres reales de cuenta no viven en el repo
+    import os
+    saved = os.environ.get("MAIL_ACCOUNTS")
+    try:
+        os.environ["MAIL_ACCOUNTS"] = "cuenta-a, cuenta-b"
+        assert mr._default_accounts() == ["cuenta-a", "cuenta-b"]
+        os.environ["MAIL_ACCOUNTS"] = ""
+        assert mr._default_accounts() == ["personal", "work"]
+    finally:
+        if saved is None:
+            os.environ.pop("MAIL_ACCOUNTS", None)
+        else:
+            os.environ["MAIL_ACCOUNTS"] = saved
+
+
 def test_dry_run_sin_red(monkeypatch, capsys, tmp_path):
     raws = {"1": AMZ_OK}
     restored = []
