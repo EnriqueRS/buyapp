@@ -113,6 +113,7 @@ REF_KW = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9_\-/]{5,19})\b", re.I)
 ALNUM_TOK = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_\-/]{5,19}\b")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SLASH_DATE_RE = re.compile(r"\d{1,4}/\d{1,2}/\d{1,4}")   # fecha con barra (N17)
 
 # --- extracción best-effort (no inventar: si no, campo ausente) ---
 # Total: prioridad por PALABRA CLAVE (decisión del usuario: el importe
@@ -274,6 +275,8 @@ def clean_ref(tok: str) -> str:
         return ""                                    # sin dígitos: palabra suelta
     if ISO_DATE.fullmatch(tok):
         return ""                                    # fechas no son refs
+    if SLASH_DATE_RE.fullmatch(tok):
+        return ""                                    # "12/05/2026": fecha con barra (N17)
     if re.fullmatch(r"\d+", tok) and len(tok) < 6:
         return ""                                    # "2026", "12345": fechas/años
     if re.fullmatch(r"\d[\d./\-]*", tok) and re.search(r"[./\-]", tok) \

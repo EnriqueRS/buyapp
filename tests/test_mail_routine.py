@@ -240,6 +240,40 @@ def test_build_messages_ref_con_barra():
     assert msgs2[0]["order_ref"] == "ABC/123/456"
 
 
+def test_fecha_con_barra_no_es_ref():
+    # N17 (regresión de N16, Security, medio): al admitir '/' en clean_ref,
+    # las fechas con barra ('12/05/2026') pasaban el filtro y se convertían
+    # en refs de pedido → pedidos fantasma. El filtro de fecha con barra las
+    # descarta; las refs legítimas con barra (N16) y las de otras tiendas se
+    # conservan intactas.
+    for fecha in ["12/05/2026", "2026-05-12", "1/2/2026", "01/02/2026",
+                  "25/12/2026", "14/07/2026", "12/05/26", "2026/5/12"]:
+        assert mr.clean_ref(fecha) == "", fecha
+    # las refs con barra de N16 siguen saliendo
+    assert mr.clean_ref("ABC123/456") == "ABC123/456"
+    assert mr.clean_ref("ABC/123/456") == "ABC/123/456"
+    # no-regresión: refs previas de otras tiendas (numérica, alfanumérica,
+    # con guiones) intactas
+    assert mr.clean_ref("402-1234567-1234567") == "402-1234567-1234567"
+    assert mr.clean_ref("SHEIN2026120400789") == "SHEIN2026120400789"
+    assert mr.clean_ref("810293847566") == "810293847566"
+    assert mr.clean_ref("7654321") == "7654321"
+
+
+def test_build_messages_fecha_con_barra_no_crea_pedido():
+    # integración (N17): frases con fechas con barra NO crean pedido; se
+    # descartan por no_order_ref en vez de crear una ref fantasma.
+    frases = ["Tu pedido 12/05/2026 enviado", "Confirmado pedido 25/12/2026",
+              "pedido nº 14/07/2026", "Pedido ref 01/02/2026"]
+    for i, subj in enumerate(frases):
+        body = f"Hola,\n{subj}.\n1 x Producto demo\nTotal: 30,14 EUR\n"
+        raw = mail(subj, "Tienda Demo <pedidos@tienda-demo.es>",
+                   f"<td-fecha-{i}@tienda-demo.es>",
+                   "Thu, 27 Nov 2026 10:00:00 +0100", body=body)
+        msgs, drop = mr.build_messages(raw)
+        assert drop == "no_order_ref" and len(msgs) == 0, subj
+
+
 def test_norm_amount():
     assert mr.norm_amount("59,90") == 59.9
     assert mr.norm_amount("1.234,56") == 1234.56
