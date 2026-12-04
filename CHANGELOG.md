@@ -57,6 +57,19 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Parser de estado (N12): la entrega prevista/futura se tomaba como entrega
+  hecha — 'Su pedido será entregado entre el martes 1 y…' o 'Entrega
+  estimada' devolvían `delivered`, el correo contaba como aviso de estado,
+  salía de la cola y nunca se le pedía el importe al respaldo aunque el correo
+  trajera el total. Ahora `status_for` descuenta las frases de entrega/envío
+  en futuro o estimación ('será entregado', 'se entregará', 'será enviado',
+  'entrega estimada/prevista', 'llegará', 'estimated delivery', 'arriving',
+  'expected delivery', …) antes de casar los estados en pasado; solo
+  'entregado/delivered/has recibido' en pasado cuentan como entrega hecha, y
+  un asunto de entrega prevista ya no cuenta como aviso en la cola. 'out for
+  delivery'/'en reparto' siguen siendo aviso (`out_for_delivery`). El criterio
+  de encolado (N11) no cambia: sin total, `falta_importe` y lo resuelve el
+  respaldo; nunca se inventa el importe.
 - Cola de espera (N11): los avisos de envío/recogida/entrega se encolaban
   cuando faltaba el importe (9 de 11 entradas en una pasada real) y cada uno
   gastaba hasta 3 llamadas al LLM para acabar posteado sin campos. Ahora un

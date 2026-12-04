@@ -330,17 +330,40 @@ def find_refs(store, subject, body):
     return refs[:2], len(refs)
 
 
+# N12: entrega prevista/futura NO es entrega hecha. Estas frases describen
+# lo que va a pasar ('será entregado', 'entrega estimada', 'expected
+# delivery', 'será enviado', …): se descuentan antes de casar los estados en
+# pasado para que una confirmación de pedido no cuente como aviso de estado
+# (si contaba, salía de la cola y nunca se le pedía el importe al respaldo).
+# 'out for delivery' NO entra: ese sí es un aviso (rama propia).
+FUTURE_DELIVERY_RE = re.compile(
+    r"ser[aá] (?:entregad[oa]s?|enviad[oa]s?|recibid[oa]s?)|"
+    r"sea (?:entregad[oa]s?|enviad[oa]s?|recibid[oa]s?)|"
+    r"(?:va|van) a (?:ser )?(?:entregad[oa]s?|enviad[oa]s?|recibir)|"
+    r"entregarse|entregar[aá](?:n|mos)?|llegar[aá](?:n|mos)?|"
+    r"entrega (?:estimada|prevista|planificada)|"
+    r"estimaci[oó]n de entrega|"
+    r"estimated delivery|expected delivery|"
+    r"expected to (?:arrive|be delivered|deliver)|"
+    r"will (?:be |not )?deliver(?:ed|ing)?|"
+    r"arriving|"
+    r"scheduled to (?:arrive|deliver|ship)|"
+    r"planned delivery", re.I)
+
+
 def status_for(subject, body):
     t = (subject + "\n" + body).lower()
     if re.search(r"devoluci[oó]n completada|\bdevuelto", t):
         return "returned"
     if re.search(r"cancelad[oa]", t):
         return "cancelled"
-    if re.search(r"entregado|has recibido tu pedido|has recibido el pedido|delivered", t):
+    # N12: entrega prevista/futura descontada antes de casar pasado
+    t_past = FUTURE_DELIVERY_RE.sub(" ", t)
+    if re.search(r"entregado|has recibido tu pedido|has recibido el pedido|delivered", t_past):
         return "delivered"
     if re.search(r"en reparto|out for delivery|entrega hoy", t):
         return "out_for_delivery"
-    if re.search(r"enviad[oa]|shipped|ha sido enviado|ha salido|on its way|en camino", t):
+    if re.search(r"enviad[oa]|shipped|ha sido enviado|ha salido|on its way|en camino", t_past):
         return "shipped"
     if re.search(r"en preparaci[oó]n|preparando", t):
         return "preparing"
@@ -790,7 +813,10 @@ def _is_notice(msg):
     if msg.get("tracking_number") or msg.get("tracking_url") \
             or msg.get("carrier"):
         return True
-    return bool(NOTICE_SUBJECT_RE.search(str(msg.get("subject") or "")))
+    subj = str(msg.get("subject") or "")
+    if FUTURE_DELIVERY_RE.search(subj):
+        return False  # N12: entrega prevista no es aviso de entrega
+    return bool(NOTICE_SUBJECT_RE.search(subj))
 
 
 def defer_reason(msg):

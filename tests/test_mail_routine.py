@@ -766,6 +766,97 @@ def test_no_defer_postea_directo(monkeypatch, tmp_path):
     assert mr.load_pending(tmp_path / "pending.json") == []
 
 
+# ------------------------------------------------------------------ N12 entrega futura
+
+def test_status_for_no_cuenta_entrega_futura_como_hecha():
+    # N12: entrega prevista/estimada NO es entrega hecha — contarla como
+    # 'delivered' convertía confirmaciones de pedido en avisos de estado
+    assert mr.status_for("Tu pedido", "Su pedido será entregado entre el "
+                         "martes 1 y el miércoles 2 de diciembre") \
+        != "delivered"
+    assert mr.status_for("Entrega estimada", "Tu pedido llega el lunes") \
+        != "delivered"
+    assert mr.status_for("Entrega prevista: 1-2 dic", "Gracias") \
+        != "delivered"
+    assert mr.status_for("Pedido", "se entregará en 48h") != "delivered"
+    assert mr.status_for("Pedido", "tu pedido llegará el lunes") \
+        != "delivered"
+    assert mr.status_for("Pedido", "va a ser entregado la semana que viene") \
+        != "delivered"
+    assert mr.status_for("Pedido", "Your order will be delivered tomorrow") \
+        != "delivered"
+    assert mr.status_for("Pedido", "Estimated delivery: December 1") \
+        != "delivered"
+    assert mr.status_for("Pedido", "expected delivery date: Dec 2") \
+        != "delivered"
+    assert mr.status_for("Pedido", "is arriving tomorrow") != "delivered"
+    # envío futuro tampoco cuenta como enviado
+    assert mr.status_for("Pedido", "será enviado en cuanto se prepare") \
+        != "shipped"
+
+
+def test_status_for_entrega_pasada_sigue_contando():
+    # 'entregado/delivered/has recibido' en pasado y sin 'será' delante
+    # siguen contando como entrega/envío hechos (regresión N11)
+    assert mr.status_for("Pedido entregado", "Tu pedido ha sido entregado") \
+        == "delivered"
+    assert mr.status_for("Tu pedido", "Has recibido tu pedido? ¡Cuéntanos!") \
+        == "delivered"
+    assert mr.status_for("Order delivered", "Your order has been delivered") \
+        == "delivered"
+    assert mr.status_for("Tu pedido ha sido enviado", "Ha salido") == "shipped"
+    assert mr.status_for("Tu pedido va en camino", "On its way") == "shipped"
+
+
+def test_status_for_out_for_delivery_es_aviso():
+    # 'out for delivery' es aviso (en reparto), no entrega hecha
+    assert mr.status_for("Tu pedido", "out for delivery — llega hoy") \
+        == "out_for_delivery"
+    assert mr.status_for("Tu paquete", "en reparto") == "out_for_delivery"
+    assert mr.status_for("Tu pedido", "entrega hoy") == "out_for_delivery"
+    assert mr._is_notice({"status": "out_for_delivery"}) is True
+
+
+def test_is_notice_no_cuenta_entrega_futura_del_asunto():
+    # N12: asunto de entrega prevista no es aviso (sin total va a la cola);
+    # los asuntos en pasado siguen siendo avisos (N11 intacto)
+    assert mr._is_notice({"subject": "Entrega estimada: 1-2 dic"}) is False
+    assert mr._is_notice({"subject": "Tu pedido llegará el lunes"}) is False
+    assert mr._is_notice({"subject": "Paquete listo para recogida"}) is True
+    assert mr._is_notice({"subject": "Enviado: tu pedido"}) is True
+    assert mr._is_notice({"subject": "Pedido entregado"}) is True
+    assert mr._is_notice({"subject": "Out for delivery"}) is True
+
+
+def test_defer_reason_entrega_futura_es_falta_importe():
+    # entrega futura en el asunto → no es aviso → sin total, falta_importe
+    assert mr.defer_reason({"subject": "Entrega estimada: 1-2 dic"}) \
+        == "falta_importe"
+    assert mr.defer_reason({"subject": "Tu pedido llegará el lunes"}) \
+        == "falta_importe"
+    # 'delivered' en pasado sigue siendo aviso → se postea tal cual
+    assert mr.defer_reason({"status": "delivered"}) is None
+
+
+def test_defer_falta_importe_con_entrega_futura(monkeypatch, tmp_path,
+                                                capsys):
+    # N12 reproducción: confirmación con entrega estimada y sin importe
+    # extraíble → falta_importe (a la cola), no aviso posteado tal cual
+    raw = mail(
+        "Confirmación de pedido QW777888999",
+        "Tienda Demo <pedidos@tienda-demo.es>", "<conf-futura@tienda-demo.es>",
+        "Fri, 04 Dec 2026 09:00:00 +0100",
+        body="Hola,\nHemos recibido tu pedido QW777888999.\n"
+             "Entrega estimada: entre el martes 1 y el miércoles 2 de "
+             "diciembre.\nSu pedido será entregado en ese plazo.\n")
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": raw})
+    assert rc == 0 and posted == []          # no se postea como aviso
+    assert "falta_importe" in capsys.readouterr().out
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "falta_importe"
+    assert "total" not in e["msg"]           # nunca se inventa el importe
+
+
 def test_dry_run_no_escribe_cola(monkeypatch, tmp_path):
     monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [(1, False)])
     monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: SIN_TOTAL)
