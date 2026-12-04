@@ -63,6 +63,15 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Parser de estado (N13b, Security): las negaciones en pasado se leían como
+  entrega hecha — 'no se ha entregado', 'no ha sido entregado todavía' o
+  'no entregado' casaban 'entregado' y devolvían `delivered`, el correo
+  contaba como aviso de estado y salía de la cola. Ahora `status_for`
+  descuenta las negaciones de entrega ('no (se )?ha (sido) entregado', 'no
+  entregado', 'sin entregar', 'pendiente de entrega', …) antes de casar el
+  pasado; 'ha sido entregado' y 'entregado el 3' siguen contando como entrega
+  hecha y 'entrega fallida' sigue sin ser entrega. Regex de negación separada
+  de la de futuro (N12): el criterio de encolado (N11) no cambia.
 - Cola de espera: el post se daba por bueno con el transporte OK aunque el
   servidor respondiera `skipped`/`rejected` por mensaje — la entrada salía de
   la cola y la propuesta (p.ej. los artículos de un pedido ya creado) se

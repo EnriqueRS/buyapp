@@ -826,6 +826,22 @@ def test_status_for_out_for_delivery_es_aviso():
     assert mr._is_notice({"status": "out_for_delivery"}) is True
 
 
+def test_status_for_negaciones_en_pasado_no_son_entrega():
+    # N13b (Security): negaciones en pasado no cuentan como entrega hecha.
+    # Antes 'no se ha entregado' casaba 'entregado' y salía 'delivered'.
+    assert mr.status_for("Pedido", "no se ha entregado") is None
+    assert mr.status_for("Pedido", "no ha sido entregado todavía") is None
+    assert mr.status_for("Pedido", "no entregado") is None
+    assert mr.status_for("Pedido", "tu pedido no se ha entregado todavía") is None
+    assert mr.status_for("Pedido", "sin entregar") is None
+    assert mr.status_for("Pedido", "pendiente de entrega") is None
+    # Los positivos siguen contando como entrega hecha
+    assert mr.status_for("Pedido", "ha sido entregado") == "delivered"
+    assert mr.status_for("Pedido", "entregado el 3") == "delivered"
+    # 'entrega fallida' no es entrega (ni lo era antes)
+    assert mr.status_for("Pedido", "entrega fallida") is None
+
+
 def test_is_notice_no_cuenta_entrega_futura_del_asunto():
     # N12: asunto de entrega prevista no es aviso (sin total va a la cola);
     # los asuntos en pasado siguen siendo avisos (N11 intacto)

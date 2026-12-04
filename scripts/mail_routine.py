@@ -350,6 +350,18 @@ FUTURE_DELIVERY_RE = re.compile(
     r"scheduled to (?:arrive|deliver|ship)|"
     r"planned delivery", re.I)
 
+# N13b (Security): negaciones en pasado. 'no se ha entregado', 'no ha sido
+# entregado todavía', 'no entregado', 'sin entregar', 'pendiente de entrega'
+# describen una entrega que NO se hizo; se descuentan antes de casar el pasado
+# para que no se lean como 'delivered'. Regex separada de FUTURE_DELIVERY_RE
+# (ésta la usa también _is_notice) para no alterar el criterio de encolado.
+NEG_DELIVERY_RE = re.compile(
+    r"\bno (?:se )?ha(?: sido)? entregad[oa]s?|"
+    r"\bno (?:fue|ha sid[oa]|est[ao]|qued[óo]) entregad[oa]s?|"
+    r"\bno entregad[oa]s?|"
+    r"\bsin entregar(?:se)?|"
+    r"\bpendiente de entrega", re.I)
+
 
 def status_for(subject, body):
     t = (subject + "\n" + body).lower()
@@ -357,8 +369,11 @@ def status_for(subject, body):
         return "returned"
     if re.search(r"cancelad[oa]", t):
         return "cancelled"
-    # N12: entrega prevista/futura descontada antes de casar pasado
-    t_past = FUTURE_DELIVERY_RE.sub(" ", t)
+    # N12: entrega prevista/futura descontada antes de casar pasado.
+    # N13b: las negaciones en pasado también se descuentan (no son entrega
+    # hecha) antes de casar el pasado.
+    t_past = NEG_DELIVERY_RE.sub(" ", t)
+    t_past = FUTURE_DELIVERY_RE.sub(" ", t_past)
     if re.search(r"entregado|has recibido tu pedido|has recibido el pedido|delivered", t_past):
         return "delivered"
     if re.search(r"en reparto|out for delivery|entrega hoy", t):
