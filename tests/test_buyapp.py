@@ -354,3 +354,47 @@ def test_paginas_html_navegacion(client):
         assert r.status_code == 200
         assert 'class="nav"' in r.text
         assert "Histórico" in r.text and "Estadísticas" in r.text
+
+
+def test_same_origin_normalizado():
+    """Bug 2026-12-04: se ignoraban esquema y puertos implícitos."""
+    from app.security import _same_origin as so
+    assert so("http://localhost:8510", "localhost:8510", "http")
+    assert not so("http://localhost", "localhost:8510", "http")
+    assert not so("https://localhost:8510", "localhost:8510", "http")
+    assert not so("http://localhost:9999", "localhost:8510", "http")
+    assert so("http://localhost", "localhost", "http")
+    assert so("http://localhost:80", "localhost", "http")
+    assert so("http://[::1]:8510", "[::1]:8510", "http")
+    assert not so("http://user@localhost:8510", "localhost:8510", "http")
+    assert not so("javascript:alert(1)", "localhost:8510", "http")
+    assert not so("", "localhost:8510", "http")
+
+
+def test_csrf_esquema_y_puerto_real(client, auth):
+    oid = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("ce1", "X-CSRF2", status="confirmed")]}).json()["results"][0]["order_id"]
+    host = {"Host": "localhost:8510"}
+
+    q = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                    headers={**host, "Origin": "http://localhost"},
+                    follow_redirects=False)
+    assert q.status_code == 403, "http://localhost ≠ localhost:8510"
+    q = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                    headers={**host, "Origin": "https://localhost:8510"},
+                    follow_redirects=False)
+    assert q.status_code == 403, "esquema distinto"
+    q = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                    headers={**host, "Origin": "http://localhost:9999"},
+                    follow_redirects=False)
+    assert q.status_code == 403, "puerto distinto"
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "confirmed"
+
+    q = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                    headers={**host, "Origin": "http://localhost:8510"},
+                    follow_redirects=False)
+    assert q.status_code == 303, "mismo origen exacto"
+    # sin Origin (curl/rutina) sigue pasando
+    q = client.post(f"/orders/{oid}/status", data={"status": "returned"},
+                    headers=host, follow_redirects=False)
+    assert q.status_code == 303

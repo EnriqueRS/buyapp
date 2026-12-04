@@ -32,27 +32,36 @@ async def _send_json(send, status: int, payload: dict) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
-def _same_origin(origin: str, host: str) -> bool:
+def _same_origin(origin: str, host_header: str, scheme: str) -> bool:
+    """Igualdad EXACTA de tríos (esquema, host, puerto), resolviendo puertos
+    implícitos: Origin sin puerto usa el de su esquema; Host sin puerto usa el
+    del esquema de la petición. Origin con userinfo o sin host → no mismo
+    origen (2026-12-04: la versión anterior ignoraba esquema y puertos)."""
     o = urlsplit(origin)
-    if not o.scheme or not o.netloc:
+    if not o.scheme or not o.hostname:
         return False
-    oh = (o.hostname or "").lower()
+    if o.username is not None or o.password is not None:
+        return False
     try:
-        op = o.port
+        op = o.port or (443 if o.scheme.lower() == "https" else 80)
     except ValueError:
         return False
-    hh = host.rsplit(":", 1)[0].lower() if (":" in host and "]" not in host) else host.lower()
-    hp = None
-    if ":" in host and "]" not in host:
-        try:
-            hp = int(host.rsplit(":", 1)[1])
-        except ValueError:
-            hp = None
-    if oh != hh:
+    hh = host_header.strip()
+    if hh.startswith("["):
+        hname, _, rest = hh[1:].partition("]")
+        hport = rest[1:] if rest.startswith(":") else ""
+    elif hh.count(":") == 1:
+        hname, _, hport = hh.partition(":")
+    else:
+        hname, hport = hh, ""
+    if not hname:
         return False
-    if op is None or hp is None:
-        return True  # puertos por defecto implícitos
-    return op == hp
+    try:
+        hp = int(hport) if hport else (443 if scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    return (o.scheme.lower() == scheme.lower()
+            and o.hostname.lower() == hname.lower() and op == hp)
 
 
 class OriginGuard:
@@ -72,7 +81,8 @@ class OriginGuard:
             origin = h.get(b"origin")
             if origin:
                 host = h.get(b"host", b"").decode("latin-1")
-                if not _same_origin(origin.decode("latin-1"), host):
+                if not _same_origin(origin.decode("latin-1"), host,
+                                    scope.get("scheme", "http")):
                     await _send_json(send, 403, {"detail": "origen no permitido"})
                     return
         await self.app(scope, receive, send)
