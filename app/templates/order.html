@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}{{ o.store | capitalize }} {{ o.external_ref }}{% endblock %}
+{% block content %}
+<a class="back" href="/">← volver</a>
+
+<article class="detail">
+  <header class="dhead">
+    <div>
+      <h1>{{ o.store | capitalize }} <span class="ref big">{{ o.external_ref }}</span></h1>
+      <p class="dtitle">{{ o.title or (o.items | length ~ ' artículo' ~ ('s' if o.items | length != 1 else '')) }}</p>
+    </div>
+    <div class="dtotal">
+      <span class="badge st-{{ o.status }}">{{ STATUS_LABELS[o.status] }}</span>
+      <span class="totalbig">{{ o.total | money(o.currency) }}</span>
+    </div>
+  </header>
+
+  <dl class="meta">
+    <div><dt>Pedido</dt><dd>{{ o.placed_at | madrid_dt }}</dd></div>
+    <div><dt>Entrega estimada</dt><dd>{{ o.eta_date | es_date }}
+      {% if is_late(o) %}<span class="late">⚠ retrasado</span>{% endif %}</dd></div>
+    <div><dt>Transportista</dt><dd>{{ o.carrier or '—' }}</dd></div>
+    <div><dt>Seguimiento</dt><dd>
+      {% if o.tracking_url %}<a href="{{ o.tracking_url }}" rel="noopener" target="_blank">{{ o.tracking_number or 'abrir' }} ↗</a>
+      {% elif o.tracking_number %}{{ o.tracking_number }}
+      {% else %}—{% endif %}</dd></div>
+  </dl>
+
+  {% if o.notes %}<p class="notes">📝 {{ o.notes }}</p>{% endif %}
+
+  <h2>Artículos</h2>
+  {% if o.items %}
+  <table class="items">
+    <thead><tr><th>Cant.</th><th>Artículo</th><th class="num">Precio ud.</th></tr></thead>
+    <tbody>
+    {% for it in o.items %}
+      <tr><td>{{ it.quantity }}</td><td>{{ it.name }}</td>
+          <td class="num">{{ it.unit_price | money(o.currency) }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">Sin artículos registrados en este pedido.</p>{% endif %}
+
+  <div class="cols">
+    <section>
+      <h2>Historial</h2>
+      <ul class="timeline">
+        {% for e in o.events %}
+        <li class="st-{{ e.status }}">
+          <span class="tlstatus">{{ STATUS_LABELS[e.status] }}</span>
+          <span class="tldate">{{ e.occurred_at | madrid_dt }}</span>
+          <span class="tlsrc">{{ 'a mano' if e.source == 'manual' else 'correo' }}</span>
+          {% if e.note %}<span class="tlnote">{{ e.note }}</span>{% endif %}
+        </li>
+        {% else %}
+        <li class="empty">Sin eventos.</li>
+        {% endfor %}
+      </ul>
+    </section>
+    <section>
+      <h2>Cambiar estado</h2>
+      <form class="stform" method="post" action="/orders/{{ o.id }}/status">
+        <select name="status">
+          {% for s in CANONICAL %}
+          <option value="{{ s }}" {% if o.status == s %}selected{% endif %}>{{ STATUS_LABELS[s] }}</option>
+          {% endfor %}
+        </select>
+        <input type="text" name="note" placeholder="nota para el historial (opcional)">
+        <button type="submit">Guardar</button>
+        <p class="hint">Queda registrado en el historial como cambio manual.</p>
+      </form>
+    </section>
+  </div>
+</article>
+{% endblock %}

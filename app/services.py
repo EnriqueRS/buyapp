@@ -1,0 +1,355 @@
+"""Lógica de buyapp: ingest idempotente, upsert de pedidos, eventos y consultas."""
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+CANONICAL_STATUSES = (
+    "confirmed", "preparing", "shipped", "out_for_delivery",
+    "delivered", "cancelled", "returned",
+)
+ACTIVE_STATUSES = ("confirmed", "preparing", "shipped", "out_for_delivery")
+
+STATUS_LABELS = {
+    "confirmed": "Confirmado",
+    "preparing": "Preparando",
+    "shipped": "Enviado",
+    "out_for_delivery": "En reparto",
+    "delivered": "Entregado",
+    "cancelled": "Cancelado",
+    "returned": "Devuelto",
+}
+
+# Columnas de orders que puede tocar el ingest (nunca notes: es campo manual)
+_MUTABLE = ("status", "currency", "total", "placed_at", "eta_date",
+            "carrier", "tracking_number", "tracking_url", "title")
+
+
+def parse_dt(value: Any) -> dt.datetime | None:
+    """ISO 8601 → datetime aware; None si no parsea."""
+    if value is None or isinstance(value, dt.datetime):
+        return value
+    s = str(value).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def parse_date(value: Any) -> dt.date | None:
+    if value is None or isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+        return value
+    if isinstance(value, dt.datetime):
+        return value.date()
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return dt.date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def parse_money(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return Decimal(str(value)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def parse_currency(value: Any) -> str | None:
+    if value is None:
+        return None
+    s = str(value).strip().upper()
+    return s if len(s) == 3 and s.isalpha() else None
+
+
+def norm_items(raw: Any) -> list[dict] | None:
+    """Lista de artículos normalizada; None si no viene lista no vacía."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    items = []
+    for it in raw:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            qty = int(it.get("quantity", 1))
+        except (TypeError, ValueError):
+            qty = 1
+        items.append({
+            "name": name,
+            "quantity": qty if qty >= 1 else 1,
+            "unit_price": parse_money(it.get("unit_price")),
+            "image_url": (str(it["image_url"]).strip() if it.get("image_url") else None),
+        })
+    return items or None
+
+
+def _result(message_id, order_id, action, reason=None):
+    return {"message_id": message_id, "order_id": order_id,
+            "action": action, "reason": reason}
+
+
+def _insert_items(conn, order_id: int, items: list[dict]) -> None:
+    for it in items:
+        conn.execute(
+            "INSERT INTO order_items (order_id, name, quantity, unit_price, image_url) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (order_id, it["name"], it["quantity"], it["unit_price"], it["image_url"]),
+        )
+
+
+def _current_items(conn, order_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT name, quantity, unit_price, image_url FROM order_items "
+        "WHERE order_id = %s ORDER BY id", (order_id,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _items_equal(stored: list[dict], new: list[dict]) -> bool:
+    if len(stored) != len(new):
+        return False
+    for a, b in zip(stored, new):
+        pa = None if a["unit_price"] is None else Decimal(a["unit_price"]).quantize(Decimal("0.01"))
+        pb = b["unit_price"]
+        if (a["name"], int(a["quantity"]), pa, a["image_url"]) != \
+           (b["name"], b["quantity"], pb, b["image_url"]):
+            return False
+    return True
+
+
+def process_message(conn, msg: dict) -> dict:
+    """Procesa un mensaje del lote. Debe llamarse dentro de una transacción propia.
+
+    Reglas (SPEC): idempotencia por message_id, upsert por (store, external_ref),
+    nulos no sobrescriben, evento solo al cambiar estado (más el inicial),
+    store+order_ref obligatorios.
+    """
+    if not isinstance(msg, dict):
+        return _result(None, None, "rejected", "mensaje no es un objeto JSON")
+
+    mid = str(msg["message_id"]).strip() if msg.get("message_id") else None
+    store = str(msg.get("store") or "").strip().lower() or None
+    ref = str(msg.get("order_ref") or "").strip() or None
+    subject = str(msg["subject"]).strip() if msg.get("subject") else None
+    received_at = parse_dt(msg.get("received_at"))
+
+    if mid:
+        prev = conn.execute(
+            "SELECT order_id FROM processed_messages WHERE message_id = %s", (mid,)
+        ).fetchone()
+        if prev:
+            return _result(mid, prev["order_id"], "skipped", "message_id ya procesado")
+
+    if not store and not ref:
+        return _result(mid, None, "rejected", "faltan store y order_ref")
+    if not store:
+        return _result(mid, None, "rejected", "falta store")
+    if not ref:
+        return _result(mid, None, "rejected", "falta order_ref")
+
+    status = str(msg["status"]).strip().lower() if msg.get("status") else None
+    if status is not None and status not in CANONICAL_STATUSES:
+        return _result(mid, None, "rejected", f"estado no válido: {status}")
+
+    new_vals: dict[str, Any] = {
+        "status": status,
+        "currency": parse_currency(msg.get("currency")),
+        "total": parse_money(msg.get("total")),
+        "placed_at": parse_dt(msg.get("placed_at")),
+        "eta_date": parse_date(msg.get("eta_date")),
+        "carrier": (str(msg["carrier"]).strip() or None) if msg.get("carrier") else None,
+        "tracking_number": (str(msg["tracking_number"]).strip() or None) if msg.get("tracking_number") else None,
+        "tracking_url": (str(msg["tracking_url"]).strip() or None) if msg.get("tracking_url") else None,
+        "title": (str(msg["title"]).strip() or None) if msg.get("title") else None,
+    }
+    items = norm_items(msg.get("items"))
+
+    cur = conn.execute(
+        "SELECT * FROM orders WHERE store = %s AND external_ref = %s",
+        (store, ref),
+    ).fetchone()
+
+    if cur is None:
+        cols, vals = [], {}
+        for col in _MUTABLE:
+            v = new_vals[col]
+            if col == "status" and v is None:
+                continue  # DEFAULT 'confirmed'
+            if v is not None:
+                cols.append(col)
+                vals[col] = v
+        if cols:
+            ph = ", ".join(f"%({c})s" for c in cols)
+            sql = (f"INSERT INTO orders (store, external_ref, {', '.join(cols)}) "
+                   f"VALUES (%(store)s, %(ref)s, {ph}) RETURNING id")
+        else:
+            sql = ("INSERT INTO orders (store, external_ref) "
+                   "VALUES (%(store)s, %(ref)s) RETURNING id")
+        ins = conn.execute(sql, {**vals, "store": store, "ref": ref}).fetchone()
+        oid = ins["id"]
+        eff_status = new_vals["status"] or "confirmed"
+        conn.execute(
+            "INSERT INTO order_events (order_id, status, occurred_at, source) "
+            "VALUES (%s, %s, COALESCE(%s, now()), 'email')",
+            (oid, eff_status, received_at),
+        )
+        if items:
+            _insert_items(conn, oid, items)
+        action = "created"
+    else:
+        oid = cur["id"]
+        sets, vals = [], {}
+        for col in _MUTABLE:
+            v = new_vals[col]
+            if v is None:
+                continue  # nulos no sobrescriben
+            old = cur[col]
+            if col == "total" and old is not None:
+                old = Decimal(old).quantize(Decimal("0.01"))
+            if v == old:
+                continue
+            sets.append(f"{col} = %(v_{col})s")
+            vals[f"v_{col}"] = v
+        status_changed = new_vals["status"] is not None and new_vals["status"] != cur["status"]
+        items_changed = False
+        if items is not None:
+            if not _items_equal(_current_items(conn, oid), items):
+                items_changed = True
+                conn.execute("DELETE FROM order_items WHERE order_id = %s", (oid,))
+                _insert_items(conn, oid, items)
+        if sets:
+            conn.execute(
+                f"UPDATE orders SET {', '.join(sets)} WHERE id = %(oid)s",
+                {**vals, "oid": oid},
+            )
+        if status_changed:
+            conn.execute(
+                "INSERT INTO order_events (order_id, status, occurred_at, source) "
+                "VALUES (%s, %s, COALESCE(%s, now()), 'email')",
+                (oid, new_vals["status"], received_at),
+            )
+        action = "updated" if (sets or status_changed or items_changed) else "unchanged"
+
+    if mid:
+        conn.execute(
+            "INSERT INTO processed_messages (message_id, order_id, store, subject, received_at) "
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (message_id) DO NOTHING",
+            (mid, oid, store, subject, received_at),
+        )
+    return _result(mid, oid, action)
+
+
+def query_orders(conn, status=None, store=None, q=None, limit=300) -> list[dict]:
+    """Pedidos + item_count con el orden del SPEC: en curso primero por eta asc
+    (sin fecha al final), luego updated_at desc; terminados detrás."""
+    where, params = [], {}
+    if status:
+        where.append("o.status = %(status)s")
+        params["status"] = status
+    if store:
+        where.append("o.store = %(store)s")
+        params["store"] = store.lower()
+    if q:
+        params["q"] = f"%{q}%"
+        where.append(
+            "(o.external_ref ILIKE %(q)s OR o.title ILIKE %(q)s OR o.store ILIKE %(q)s "
+            "OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id "
+            "AND oi.name ILIKE %(q)s))"
+        )
+    params["limit"] = limit
+    rows = conn.execute(
+        "SELECT o.*, "
+        "(SELECT count(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count "
+        "FROM orders o "
+        + ("WHERE " + " AND ".join(where) + " " if where else "")
+        + "ORDER BY (o.status = ANY(%(done)s)) ASC, o.eta_date NULLS LAST, "
+          "o.updated_at DESC LIMIT %(limit)s",
+        {**params, "done": list(set(CANONICAL_STATUSES) - set(ACTIVE_STATUSES))},
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_order_full(conn, oid: int) -> dict | None:
+    order = conn.execute("SELECT * FROM orders WHERE id = %s", (oid,)).fetchone()
+    if not order:
+        return None
+    order = dict(order)
+    order["items"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM order_items WHERE order_id = %s ORDER BY id", (oid,))]
+    order["events"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM order_events WHERE order_id = %s ORDER BY occurred_at DESC, id DESC",
+        (oid,))]
+    return order
+
+
+def counters(conn) -> dict:
+    row = conn.execute(
+        "SELECT "
+        "count(*) FILTER (WHERE status = ANY(%(active)s)) AS active, "
+        "count(*) FILTER (WHERE status = 'delivered' AND COALESCE("
+        "  (SELECT max(occurred_at) FROM order_events e "
+        "   WHERE e.order_id = o.id AND e.status = 'delivered'), updated_at"
+        ") >= now() - interval '7 days') AS delivered_7d, "
+        "COALESCE(sum(total) FILTER (WHERE status = ANY(%(active)s)), 0) AS pending_amount "
+        "FROM orders o",
+        {"active": list(ACTIVE_STATUSES)},
+    ).fetchone()
+    return {"active": row["active"], "delivered_7d": row["delivered_7d"],
+            "pending_amount": row["pending_amount"]}
+
+
+def update_order(conn, oid: int, body: dict, source: str = "manual") -> dict | None:
+    """PATCH manual: solo campos presentes y no nulos; evento source manual si cambia estado."""
+    cur = conn.execute("SELECT * FROM orders WHERE id = %s", (oid,)).fetchone()
+    if not cur:
+        return None
+    allowed = ("status", "eta_date", "notes", "tracking_number", "tracking_url", "carrier")
+    sets, vals = [], {}
+    status_changed = False
+    new_status = None
+    for col in allowed:
+        v = body.get(col)
+        if v is None:
+            continue
+        if col == "status":
+            v = str(v).strip().lower()
+            if v not in CANONICAL_STATUSES:
+                raise ValueError(f"estado no válido: {v}")
+            if v == cur["status"]:
+                continue
+            status_changed = True
+            new_status = v
+        elif col == "eta_date":
+            v = parse_date(v)
+            if v is None:
+                continue
+        else:
+            v = str(v).strip()
+        sets.append(f"{col} = %(v_{col})s")
+        vals[f"v_{col}"] = v
+    if sets:
+        conn.execute(f"UPDATE orders SET {', '.join(sets)} WHERE id = %(oid)s",
+                     {**vals, "oid": oid})
+    if status_changed:
+        conn.execute(
+            "INSERT INTO order_events (order_id, status, source, note) "
+            "VALUES (%s, %s, %s, %s)",
+            (oid, new_status, source,
+             str(body["note"]).strip() if body.get("note") else None),
+        )
+    return get_order_full(conn, oid)

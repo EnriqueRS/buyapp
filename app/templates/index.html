@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Pedidos{% endblock %}
+{% block content %}
+<section class="stats">
+  <div class="stat">
+    <span class="statnum">{{ stats.active }}</span>
+    <span class="statlbl">en curso</span>
+  </div>
+  <div class="stat">
+    <span class="statnum">{{ stats.delivered_7d }}</span>
+    <span class="statlbl">entregados · 7 días</span>
+  </div>
+  <div class="stat">
+    <span class="statnum">{{ stats.pending_amount | money }}</span>
+    <span class="statlbl">importe en curso</span>
+  </div>
+</section>
+
+<section class="filters">
+  <div class="chips">
+    <a class="chip {% if not status %}on{% endif %}"
+       href="/?{% if store %}store={{ store }}&{% endif %}{% if q %}q={{ q | urlencode }}{% endif %}">Todos</a>
+    {% for s in CANONICAL %}
+    <a class="chip st-{{ s }} {% if status == s %}on{% endif %}"
+       href="/?status={{ s }}{% if store %}&store={{ store }}{% endif %}{% if q %}&q={{ q | urlencode }}{% endif %}">{{ STATUS_LABELS[s] }}</a>
+    {% endfor %}
+  </div>
+  <form class="fsearch" method="get" action="/">
+    {% if status %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
+    <select name="store">
+      <option value="">Todas las tiendas</option>
+      {% for st in stores %}
+      <option value="{{ st }}" {% if store == st %}selected{% endif %}>{{ st | capitalize }}</option>
+      {% endfor %}
+    </select>
+    <input type="search" name="q" placeholder="Nº pedido, artículo, tienda…" value="{{ q }}">
+    <button type="submit">Filtrar</button>
+  </form>
+</section>
+
+<section class="list">
+  {% if not orders %}
+  <p class="empty">No hay pedidos que coincidan. Cuando la rutina lea un correo de compra, aparecerá aquí.</p>
+  {% endif %}
+  {% for o in orders %}
+  <a class="order" href="/orders/{{ o.id }}">
+    <div class="orow1">
+      <span class="store">{{ o.store | capitalize }}</span>
+      <span class="ref">{{ o.external_ref }}</span>
+      <span class="badge st-{{ o.status }}">{{ STATUS_LABELS[o.status] }}</span>
+    </div>
+    <div class="orow2">
+      <span class="otitle">{{ o.title or (o.item_count ~ ' artículo' ~ ('s' if o.item_count != 1 else '')) }}</span>
+      <span class="total">{{ o.total | money(o.currency) }}</span>
+    </div>
+    <div class="orow3">
+      {% if o.eta_date %}
+        {% if is_late(o) %}<span class="late">⚠ retrasado</span>{% endif %}
+        <span class="eta">entrega ~ {{ o.eta_date | es_date }}</span>
+      {% else %}
+        <span class="eta nodate">sin fecha estimada</span>
+      {% endif %}
+      {% if o.tracking_url %}<span class="track">seguimiento ↗</span>{% endif %}
+      <span class="updated">act. {{ o.updated_at | madrid_dt }}</span>
+    </div>
+  </a>
+  {% endfor %}
+</section>
+{% endblock %}

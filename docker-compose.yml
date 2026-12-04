@@ -1,0 +1,33 @@
+name: buyapp
+
+services:
+  buyapp:
+    build:
+      context: .
+      target: prod
+    container_name: buyapp
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${APP_PORT}:8510"
+    networks:
+      - postgres-vector_default
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8510/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: dev
+    env_file: .env
+    networks:
+      - postgres-vector_default
+
+networks:
+  postgres-vector_default:
+    external: true
