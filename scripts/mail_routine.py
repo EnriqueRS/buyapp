@@ -77,7 +77,7 @@ FACTURA = re.compile(r"\bfacturas?\b", re.I)
 REF_AMAZON = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
 REF_KW = re.compile(
     r"(?:pedidos?\b|orders?\b|order\s*(?:id|number|#)|n[ºo°#]\s*(?:de\s+pedido)?"
-    r"|num\.?\s*(?:de\s*)?pedido|referencia|ref\.?)[:\s>#ºo]*"
+    r"|num\.?\s*(?:de\s+)?pedido|referencia|ref\.?)[ \t:>#ºo]*"
     r"([A-Za-z0-9][A-Za-z0-9_\-]{5,19})\b", re.I)
 ALNUM_TOK = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9_\-]{5,19}\b")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -100,12 +100,16 @@ TRACK_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 TRACK_NUM_RE = re.compile(
     r"(?:n[úu]mero\s+de\s+(?:seguimiento|localizaci[oó]n)|tracking\s*(?:number|id)|"
     r"localizador)[:\s#]+([A-Za-z0-9\-]{6,40})", re.I)
-# Artículos: "1 x Nombre" / "2 X Nombre" en línea (patrón común ES/EN)
+# Artículos: "1 x Nombre" / "2 X Nombre" en línea (patrón común ES/EN).
+# OJO (Security B1): nada de \s en anclas ^$ — con re.M permite saltar
+# líneas y multiplica el coste por cada inicio de línea (cuadrático en
+# documentos con miles de líneas vacías).
 ITEM_LINE = re.compile(
-    r"^\s*(\d{1,2})\s*[xX×]\s+([^\n|]{3,300}?)\s*(?:\|.*$)?$", re.M)
+    r"^[ \t]*(\d{1,2})[ \t]*[xX×][ \t]+([^\n|]{3,300}?)[ \t]*"
+    r"(?:\|[^\n]*)?$", re.M)
 ITEM_WITH_PRICE = re.compile(
-    r"^\s*(\d{1,2})\s*[xX×]\s+(.+?)\s*(?:-|\|)?\s*(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})\s*€?",
-    re.M)
+    r"^[ \t]*(\d{1,2})[ \t]*[xX×][ \t]+(.{3,300}?)[ \t]*(?:-|\|)[ \t]*"
+    r"(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})[ \t]*€?[ \t]*$", re.M)
 
 ES_MONTHS = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5,
              "junio": 6, "julio": 7, "agosto": 8, "septiembre": 9,
@@ -358,8 +362,9 @@ def build_messages(raw: bytes):
         return [], "review"
     if MARKETING.search(subject) and not strong_tx:
         return [], "marketing"
-    if not strong_tx and MARKETING.search(text) \
-            and not re.search(r"confirmaci|gracias por tu", text, re.I):
+    probe = text[:65536]   # señales de cuerpo: solo la primera ventana (B1)
+    if not strong_tx and MARKETING.search(probe) \
+            and not re.search(r"confirmaci|gracias por tu", probe, re.I):
         return [], "marketing"
     if ACCOUNT_SIGNAL.search(subject):
         return [], "account_notice"
@@ -442,21 +447,92 @@ def _root_domain(dom):
     return parts[-2]
 
 
+def _all_pos(low: str, pat: str) -> list[int]:
+    out, i = [], 0
+    while True:
+        j = low.find(pat, i)
+        if j == -1:
+            return out
+        out.append(j)
+        i = j + 1
+
+
+def _strip_html(s: str) -> str:
+    """Elimina bloques <style|script>…</…>, comentarios y etiquetas → '\\n' en
+    pasada LINEAL estricta (Security B1: el regex `.*?</\\1>` con re.S era
+    cuadrático con miles de <style> sin cerrar — medido >300 s para 1,2 MB).
+    Todas las búsquedas (cierres, '>', '-->') usan índices precalculados con
+    punteros monótonos: O(n) en el peor caso, sin backtracking."""
+    low = s.lower()
+    closes = {"style": _all_pos(low, "</style"), "script": _all_pos(low, "</script")}
+    gts = _all_pos(low, ">")
+    ends = _all_pos(low, "-->")
+    ptr = {"style": 0, "script": 0, "gt": 0, "end": 0}
+    out = []
+    i, n = 0, len(s)
+
+    def next_gt(after: int) -> int:
+        p = ptr["gt"]
+        while p < len(gts) and gts[p] <= after:
+            p += 1
+        ptr["gt"] = p
+        return gts[p] if p < len(gts) else -1
+
+    while i < n:
+        if s[i] != "<":
+            out.append(s[i])
+            i += 1
+            continue
+        tag = None
+        if low.startswith("<style", i):
+            tag = "style"
+        elif low.startswith("<script", i):
+            tag = "script"
+        if tag:
+            cl = closes[tag]
+            p = ptr[tag]
+            while p < len(cl) and cl[p] < i:
+                p += 1
+            ptr[tag] = p
+            if p < len(cl):                      # bloque cerrado: saltar entero
+                j = next_gt(cl[p])
+                i = j + 1 if j != -1 else n
+                continue
+            j = next_gt(i)                       # sin cierre: fuera solo el tag
+            i = j + 1 if j != -1 else n
+            out.append("\n")
+            continue
+        if low.startswith("<!--", i):
+            p = ptr["end"]
+            while p < len(ends) and ends[p] < i:
+                p += 1
+            ptr["end"] = p
+            i = ends[p] + 3 if p < len(ends) else n
+            continue
+        j = next_gt(i)
+        if j == -1:
+            break
+        out.append("\n")
+        i = j + 1
+    return "".join(out)
+
+
 def _body_text(msg):
     """Texto del correo con <style>/<script> eliminados ANTES de despojar
     etiquetas (el prototipo dejaba el CSS como 'texto' y de ahí salían refs
-    basura tipo 'ers-color-scheme')."""
+    basura tipo 'ers-color-scheme'). Lineal: sin regex con backtracking y
+    con tope de 400 KB (Security B1): ningún correo de pedido real pasa de
+    ahí; lo que sobre es pie de newsletter que no aporta campos."""
     try:
         b = msg.get_body(preferencelist=("plain", "html"))
         if b is None:
             return ""
         c = b.get_content()
-        if isinstance(c, str) and b.get_content_type() == "text/html":
-            c = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", c, flags=re.S | re.I)
-            c = re.sub(r"<[^>]+>", "\n", c)
-            c = _unescape(c)
-        elif isinstance(c, str) and "<style" in c:
-            c = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", c, flags=re.S | re.I)
+        if isinstance(c, str):
+            if len(c) > 400_000:
+                c = c[:400_000]
+            if "<" in c:
+                c = _unescape(_strip_html(c))
         return c
     except Exception:
         for part in msg.walk():
@@ -493,7 +569,7 @@ def himalaya_accounts():
 
 
 def list_ids(account, folder, since_iso):
-    """IDs nuevos: envelope list filtrado por fecha y por cursor."""
+    """[(id, ya_leido)] nuevos: envelope list filtrado por fecha y por cursor."""
     ids, page = [], 1
     while True:
         p = subprocess.run(
@@ -513,11 +589,31 @@ def list_ids(account, folder, since_iso):
             date_s = str(e.get("date", ""))[:10]
             if date_s and date_s < since_iso:
                 continue
-            ids.append(int(e["id"]))
+            flags = [str(f).lower() for f in (e.get("flags") or [])]
+            ids.append((int(e["id"]), "seen" in flags))
         if len(arr) < 500:
             break
         page += 1
-    return sorted(set(ids))
+    seen, out = set(), []
+    for i, s in sorted(ids):
+        if i not in seen:
+            seen.add(i)
+            out.append((i, s))
+    return out
+
+
+def restore_unseen(account, folder, eid):
+    """message export marca el correo como LEÍDO (himalaya 1.2 no tiene modo
+    read-only; Security M1). Devolvemos el estado UNREAD a los que no lo
+    estaban; best-effort, el fallo no interrumpe la rutina."""
+    try:
+        subprocess.run(
+            ["himalaya", "flag", "remove", "-a", account, "--folder", folder,
+             str(eid), "seen"],
+            capture_output=True, timeout=60)
+        return True
+    except Exception:
+        return False
 
 
 def fetch_raw(account, folder, eid):
@@ -574,10 +670,10 @@ def run(account, folder, args, state, token, summary):
     else:
         since = (datetime.now(timezone.utc)
                  - timedelta(days=min(args.window_days, 14))).date().isoformat()
-    ids = [i for i in list_ids(account, folder, since) if i > cursor]
+    inbox = [t for t in list_ids(account, folder, since) if t[0] > cursor]
     new_max = cursor
     pending = []
-    for eid in ids:
+    for eid, was_seen in inbox:
         if summary["read"] >= args.limit:
             break
         if time.time() - summary["t0"] > args.budget:
@@ -585,6 +681,8 @@ def run(account, folder, args, state, token, summary):
             break
         raw = fetch_raw(account, folder, eid)
         summary["read"] += 1
+        if not was_seen and not restore_unseen(account, folder, eid):
+            summary["seen_restore_fail"] += 1
         if raw is None:
             summary["rejects"]["export_fail"] += 1
             continue
@@ -646,7 +744,7 @@ def main(argv=None):
         return 2
     state = load_state(args.state)
     summary = {"read": 0, "candidates": 0, "actions": {}, "post_fail": False,
-               "budget_stop": False, "reject_detail": [],
+               "budget_stop": False, "reject_detail": [], "seen_restore_fail": 0,
                "rejects": Counter(), "t0": time.time()}
     for acct in args.account or DEFAULT_ACCOUNTS:
         run(acct, args.folder, args, state, token, summary)
@@ -657,6 +755,8 @@ def main(argv=None):
     print(f"leídos={summary['read']} candidatos={summary['candidates']} "
           + " ".join(f"{k}={v}" for k, v in sorted(summary["actions"].items()))
           + (" BUDGET_STOP" if summary.get("budget_stop") else "")
+          + (f" seen-sin-restaurar={summary['seen_restore_fail']}"
+             if summary.get("seen_restore_fail") else "")
           + (" POST_FAIL(cursor no avanzó)" if summary.get("post_fail") else ""))
     if summary["rejects"]:
         print("descartes: " + ", ".join(

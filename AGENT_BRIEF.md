@@ -201,6 +201,10 @@ Reglas de relleno:
 - **Cursor**: guarda `UIDVALIDITY` + último `UID` por carpeta (o `historyId` de Gmail) tras
   recibir todas las respuestas. Si lo pierdes o el buzón cambia, relee 7 días y deja que la app
   diga `skipped`. Nunca reenvíes el buzón completo.
+- **Leer marca como visto**: exportar un correo con himalaya lo pone en leído (también en
+  `--dry-run`; no hay modo read-only). `scripts/mail_routine.py` restaura UNREAD después de
+  cada export; si ejecutas la rutina a mano con otro método, avisa en el informe de los
+  correos que queden marcados.
 
 ## 9. Prohibiciones absolutas
 

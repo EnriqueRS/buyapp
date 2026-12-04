@@ -96,6 +96,13 @@ INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300              # rea
 - Cursor: último id IMAP procesado por cuenta; sin cursor, ventana de 7 días. Solo
   INBOX. Idempotencia por `message_id` (cabecera tal cual; SHA-256 si >100): reenviar
   da `skipped`.
+- **Leer un correo lo marca como visto** (himalaya 1.2 no tiene export read-only, ni
+  en `--dry-run`): el script guarda el estado previo por envelope y restaura UNREAD
+  tras el export (`himalaya flag remove … seen`, best-effort). Si algo falla a medio
+  exportar, un correo puede quedar marcado leído: se ve como `seen-sin-restaurar` en
+  el resumen.
+- El stderr de himalaya **nunca se imprime** (todos los subprocess capturan); se
+  verificó que los errores de auth no revelan la app password del `auth.cmd`.
 - Reglas duras: un mensaje por correo (dos refs válidas → sufijos `#1/#2`; tres o más
   se descarta como resumen); `order_ref` con dígitos y corroborado (junto a
   «pedido/order» o repetido en el correo), patrón fijo solo para Amazon

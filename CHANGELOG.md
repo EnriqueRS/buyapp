@@ -50,6 +50,13 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- ReDoS en el parser de la rutina (Security B1): `_body_text` usaba un regex con
+  backtracking para bloques `<style>/<script>` (cuadrático con miles de aperturas
+  sin cerrar — medido >300 s para 1,2 MB). Sustituido por `_strip_html` lineal con
+  índices precalculados + tope de 400 KB del HTML y anclas `^$` sin `\s` en los
+  patrones de artículos. Test de cota de tiempo incluido.
+- Tests desanonimizados (Security B2): nombre del usuario, refs de pedido y
+  shipment-ids vistos en el buzón real sustituidos por datos sintéticos.
 - QA3 (menores): `page=0` en `/api/orders` ya no cae al modo histórico — se acota
   a 1 igual que los negativos. Importes no representables en `numeric(10,2)`
   (`|x| > 99999999.99`, p. ej. `999999999.99` o `1e308`) se tratan como ausentes

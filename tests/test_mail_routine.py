@@ -5,7 +5,7 @@ from scripts import mail_routine as mr
 
 
 def mail(subject, frm, mid, date, body=None, html=None, auth=None):
-    hdrs = [f"Message-ID: {mid}", f"From: {frm}", "To: QUIQUE <u@example.org>",
+    hdrs = [f"Message-ID: {mid}", f"From: {frm}", "To: Destinatario <user@example.org>",
             f"Subject: {subject}", f"Date: {date}", "MIME-Version: 1.0"]
     if auth:
         hdrs.append(f"Authentication-Results: mx.example.org; {auth}")
@@ -22,7 +22,7 @@ AMZ_OK = mail(
     "Tu pedido 402-1234567-1234567 ha sido enviado",
     "Amazon <envios@amazon.es>", "<abc-123@email.amazon.com>",
     "Thu, 03 Dec 2026 10:15:00 +0100",
-    body="Hola Cliente,\nTu pedido 402-1234567-1234567 ha sido enviado.\n"
+    body="Hola,\nTu pedido 402-1234567-1234567 ha sido enviado.\n"
          "1 x Auriculares Bluetooth SoundCore\n"
          "Total: 59,90 €\nTransportista: Amazon Logistics\n"
          "Número de seguimiento: TBA123456789123\n"
@@ -147,7 +147,7 @@ def test_descartes_obligatorios():
                               "Amazon <phish@amazon.es>", "<spf-1@amazon.es>",
                               "Fri, 04 Dec 2026 08:00:00 +0100",
                               body="Pedido 402-1234567-1234567", auth="spf=fail"),
-        "not_a_store": mail("Reenvío de tu pedido", "Cliente <cliente@example.org>",
+        "not_a_store": mail("Reenvío de tu pedido", "Ana <ana@gmail.com>",
                             "<u-1@example.org>", "Fri, 04 Dec 2026 08:00:00 +0100",
                             body="tu pedido 402-1234567-1234567"),
         "no_order_ref": mail("Tu pedido va en camino", "SHEIN <order@mail.shein.com>",
@@ -239,24 +239,24 @@ def test_sheinnotice_mapea_a_shein():
 
 
 def test_amazon_items_desde_asunto_real():
-    raw = mail('Entregado: “Modelo90 Percha para pared de metal”',
+    raw = mail('Entregado: “Percha decorativa MODELO90”',
                "Amazon <confirmar-envio@amazon.es>", "<am-q@amazon.es>",
                "Fri, 04 Dec 2026 09:00:00 +0100",
                body="Tu pedido 305-9876543-1234567 ha sido entregado")
     msgs, drop = mr.build_messages(raw)
     assert drop is None
     assert msgs[0]["status"] == "delivered"
-    assert msgs[0]["items"] and "Modelo90 Percha" in msgs[0]["items"][0]["name"]
+    assert msgs[0]["items"] and "Percha decorativa" in msgs[0]["items"][0]["name"]
     assert msgs[0]["items"][0]["quantity"] == 1
 
 
 def test_ecoscooting_descartado_y_amazon_rescatado():
     # caso real: ecoscooting con su shipment-id de 18 dígitos → fuera
-    raw = mail("¡En camino! Tu pedido está en tránsito - 296400000000000000",
+    raw = mail("¡En camino! Tu pedido está en tránsito - 999900001111222233",
                "Ecoscooting <noreply@service.ecoscooting.com>",
                "<eco-1@ecoscooting.com>", "Fri, 04 Dec 2026 08:00:00 +0100",
-               body="Envío 296400000000000000 en tránsito. Sigue tu paquete en "
-                    "https://tracking.ecoscooting.com/296400000000000000")
+               body="Envío 999900001111222233 en tránsito. Sigue tu paquete en "
+                    "https://tracking.ecoscooting.com/999900001111222233")
     msgs, drop = mr.build_messages(raw)
     assert msgs == [] and drop == "carrier_notice"
     # un aviso de GLS que SÍ trae el pedido de Amazon identificable: entra
@@ -272,8 +272,13 @@ def test_ecoscooting_descartado_y_amazon_rescatado():
 
 def test_dry_run_sin_red(monkeypatch, capsys, tmp_path):
     raws = {"1": AMZ_OK}
-    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [1, 2, 3])
-    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
+    restored = []
+    monkeypatch.setattr(mr, "list_ids",
+                        lambda a, f, s: [(1, False), (2, True), (3, False)])
+    monkeypatch.setattr(mr, "fetch_raw",
+                        lambda a, f, e: raws.get(str(e)))
+    monkeypatch.setattr(mr, "restore_unseen",
+                        lambda a, f, e: restored.append(e) or True)
     monkeypatch.setattr(mr.urllib.request, "urlopen",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("red!")))
     rc = mr.main(["--dry-run", "--account", "gmail",
@@ -283,3 +288,35 @@ def test_dry_run_sin_red(monkeypatch, capsys, tmp_path):
     assert "402-1234567-1234567" in out
     assert "leídos=3" in out
     assert not (tmp_path / "st.json").exists()   # dry-run no avanza cursor
+    # export marca leídos (M1): se restaura solo en los que eran unread
+    assert restored == [1, 3]
+
+
+def test_re_dos_se_acota_tiempo():
+    """Security B1: 20.000 <style> sin cerrar + 1 MB no debe explotar.
+    El regex con backtracking tardaba >300 s; ahora acotado."""
+    import time
+    html = ("<html><head>" + "<style>" * 20000 + "x" * 1_000_000
+            + "</head><body>pedido 305-1111111-1111111</body></html>")
+    raw = mail("Tu pedido 305-1111111-1111111 enviado", "Amazon <cs@amazon.es>",
+               "<redos@amazon.es>", "Fri, 04 Dec 2026 09:00:00 +0100", html=html)
+    t0 = time.perf_counter()
+    msgs, drop = mr.build_messages(raw)
+    dt = time.perf_counter() - t0
+    assert dt < 2.0, f"build_messages tardó {dt:.2f} s (posible ReDoS)"
+    assert drop is None and msgs[0]["order_ref"] == "305-1111111-1111111"
+    # miles de líneas vacías con anclajes ^$ tampoco (segundo caso medido)
+    s2 = "\n" * 100_000 + "1 x " + "z" * 500_000
+    t0 = time.perf_counter()
+    mr.build_messages(mail("Pedido 402-1111111-1111111 en camino",
+                           "Amazon <cs@amazon.es>", "<redos2@amazon.es>",
+                           "Fri, 04 Dec 2026 09:00:00 +0100",
+                           html="<html><body>" + s2 + "</body></html>"))
+    assert time.perf_counter() - t0 < 2.0
+
+
+def test_strip_html_bloques_y_comentarios():
+    t = mr._strip_html('<p>hola</p><style type="x">.no{color:red}</style>'
+                       '<script>var Tampoco = 1;</script><!-- 12345699 --><b>adiós</b>')
+    assert "no{color" not in t and "Tampoco" not in t and "12345699" not in t
+    assert "hola" in t and "adiós" in t
