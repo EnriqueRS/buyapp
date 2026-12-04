@@ -36,7 +36,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 - A1: `tracking_url`/`image_url` aceptan solo esquemas `http(s)`; enlace de
   seguimiento con `rel="noopener noreferrer"` y `referrerpolicy="no-referrer"`.
 - A2: middleware anti-CSRF (403 en mutaciones cross-site por
-  `Sec-Fetch-Site`/`Origin`).
+  `Sec-Fetch-Site`/`Origin`); corregida la comparación de origen: igualdad
+  exacta de (esquema, host, puerto) con puertos implícitos resueltos.
 - M2: cuerpo ≤1 MB (413 sin lectura completa) + cotas por campo.
 - M3: comparación de token en tiempo constante (`hmac.compare_digest`).
 - M4: contenedor no-root, `cap_drop ALL`, `no-new-privileges`, rootfs
