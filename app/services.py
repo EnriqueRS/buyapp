@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -19,6 +20,16 @@ STATUS_LABELS = {
     "delivered": "Entregado",
     "cancelled": "Cancelado",
     "returned": "Devuelto",
+}
+
+# Orden del flujo para el guard de monotonía (QA 2026-12-04): un correo más
+# antiguo que el último evento no puede retroceder el estado. cancelled y
+# delivered comparten rango (llegar a "cancelado" desde en-tránsito es avance;
+# "cancelado" → "entregado" exige un correo posterior). returned va tras
+# delivered para permitir devolver un pedido entregado.
+FLOW_RANK = {
+    "confirmed": 1, "preparing": 2, "shipped": 3, "out_for_delivery": 4,
+    "cancelled": 5, "delivered": 5, "returned": 6,
 }
 
 # Columnas de orders que puede tocar el ingest (nunca notes: es campo manual)
@@ -88,11 +99,56 @@ def parse_date(value: Any) -> dt.date | None:
 
 
 def parse_money(value: Any) -> Decimal | None:
+    """Importes con punto o coma decimal (QA 2026-12-04).
+
+    - "59,90" → 59.90 (coma como decimal cuando no hay punto)
+    - "1.234,56" → 1234.56 y "1,234.56" → 1234.56 (el separador más a la
+      derecha es el decimal; el otro agrupa de 3 en 3)
+    - grupos de miles mal formados o texto sin dígitos → None (campo ausente)
+    """
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        s = str(value)
+    else:
+        s = str(value).strip().replace("\u00a0", "").replace(" ", "")
+        if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):
+            return None
+    has_c, has_d = "," in s, "." in s
+    if has_c and has_d:
+        dec = "," if s.rfind(",") > s.rfind(".") else "."
+        thou = "." if dec == "," else ","
+        head, _, frac = s.rpartition(dec)
+        groups = head.split(thou)
+        if len(groups) > 1 and not (
+            1 <= len(groups[0].lstrip("-")) <= 3
+            and all(len(g) == 3 and g.isdigit() for g in groups[1:])
+        ):
+            return None  # miles mal agrupados
+        if frac and (len(frac) > 2 or not frac.isdigit()):
+            return None  # "12,345.678": el decimal no puede tener 3 cifras
+        s = "".join(groups) + ("." + frac if frac else "")
+    elif has_c:
+        groups = s.split(",")
+        if len(groups) == 2:
+            s = groups[0] + "." + groups[1]  # coma decimal
+        elif not (1 <= len(groups[0].lstrip("-")) <= 3
+                  and all(len(g) == 3 and g.isdigit() for g in groups[1:])):
+            return None  # "1,23,456"
+        else:
+            s = "".join(groups)  # miles tipo "1,234,567"
+        if not re.fullmatch(r"-?\d*(\.\d*)?", s) or s in ("", "-", "."):
+            return None
+    elif has_d:
+        groups = s.split(".")
+        if len(groups) > 2 and not (1 <= len(groups[0].lstrip("-")) <= 3
+                                    and all(len(g) == 3 for g in groups[1:])):
+            return None  # "12.345.67"
+        if len(groups) > 2:
+            s = "".join(groups)
     try:
-        return Decimal(str(value)).quantize(Decimal("0.01"))
-    except (InvalidOperation, ValueError):
+        return Decimal(s).quantize(Decimal("0.01"))
+    except InvalidOperation:
         return None
 
 
@@ -264,22 +320,45 @@ def process_message(conn, msg: dict) -> dict:
         action = "created"
     else:
         oid = cur["id"]
+        # Guard de monotonía (QA 2026-12-04): correos más antiguos que el último
+        # evento no cambian el estado ni reescriben campos ya rellenos; solo
+        # rellenan huecos. Un retroceso en el flujo exige además un correo
+        # posterior al último evento.
+        last_ev = conn.execute(
+            "SELECT max(occurred_at) AS m FROM order_events WHERE order_id = %s",
+            (oid,)).fetchone()["m"]
+        msg_time = received_at or dt.datetime.now(dt.timezone.utc)
+        stale = last_ev is not None and msg_time < last_ev
+        new_status = new_vals["status"]
+        if new_status is not None and new_status == cur["status"]:
+            new_status = None
+        if new_status is not None and last_ev is not None:
+            if stale:
+                new_status = None
+            elif (FLOW_RANK[new_status] < FLOW_RANK[cur["status"]]
+                  and msg_time <= last_ev):
+                new_status = None
         sets, vals = [], {}
         for col in _MUTABLE:
-            v = new_vals[col]
+            v = new_status if col == "status" else new_vals[col]
             if v is None:
                 continue  # nulos no sobrescriben
             old = cur[col]
+            if stale and old is not None and col != "status":
+                continue  # correo antiguo: solo rellenar campos vacíos
             if col == "total" and old is not None:
                 old = Decimal(old).quantize(Decimal("0.01"))
             if v == old:
                 continue
             sets.append(f"{col} = %(v_{col})s")
             vals[f"v_{col}"] = v
-        status_changed = new_vals["status"] is not None and new_vals["status"] != cur["status"]
+        status_changed = new_status is not None
         items_changed = False
         if items is not None:
-            if not _items_equal(_current_items(conn, oid), items):
+            current = _current_items(conn, oid)
+            if current and stale:
+                pass  # correo antiguo: no reemplaza artículos ya guardados
+            elif not _items_equal(current, items):
                 items_changed = True
                 conn.execute("DELETE FROM order_items WHERE order_id = %s", (oid,))
                 _insert_items(conn, oid, items)

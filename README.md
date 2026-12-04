@@ -37,6 +37,8 @@ curl -s -X POST localhost:8510/api/ingest \
 - `action` ∈ `created|updated|unchanged|skipped|rejected`; el mismo `message_id` dos veces → `skipped`.
 - Campos `null`/ausentes no sobrescriben; lote máx. 500 mensajes; un mensaje inválido se rechaza sin romper el lote.
 - Fechas ISO 8601 (`Z` o con offset). Valores no parseables se tratan como ausentes; un `status` fuera de los canónicos rechaza el mensaje.
+- **Importes:** se aceptan formatos europeos: `"59,90"`→59.90, `"1.234,56"` y `"1,234.56"`→1234.56. Grupos de miles mal formados o 3+ decimales se descartan (campo ausente). Una sola coma sin punto se trata siempre como decimal.
+- **Correos fuera de orden (guard de monotonía):** si el `received_at` del mensaje es anterior al último evento del pedido, el estado se ignora, no se crea evento, no se reemplazan los artículos y los campos ya rellenados no se sobrescriben (solo se rellenan huecos). Un correo **posterior** al último evento sí puede cambiar el estado, incluso retrocederlo (p. ej. reactivación manual seguida de correo nuevo). El PATCH manual nunca se bloquea.
 
 ## API
 

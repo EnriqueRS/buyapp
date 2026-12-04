@@ -204,3 +204,56 @@ def test_campos_largos(client, auth):
 
 def test_openapi_oculto(client):
     assert client.get("/openapi.json").status_code == 404
+
+
+# ---- correcciones QA 2026-12-04 ----
+
+def test_guard_monotonia_correo_anticuado(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("gm1", "X-STALE", status="shipped", received_at="2026-12-01T10:00:00Z",
+            tracking_url="https://track.example/x")]}).json()["results"][0]
+    assert r["action"] == "created"
+    oid = r["order_id"]
+
+    # correo de 2020 que "retrocede" a confirmed: ignora el estado, solo rellena huecos
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("gm2", "X-STALE", status="confirmed", received_at="2020-01-01T00:00:00Z",
+            tracking_number="OLDTN", carrier="CORREOS")]}).json()["results"][0]
+    assert r2["action"] == "updated"  # rellena tracking_number/carrier
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["status"] == "shipped", "un correo antiguo no debe retroceder el estado"
+    assert o["tracking_number"] == "OLDTN"
+    assert len(o["events"]) == 1, "sin evento nuevo por correo anticuado"
+
+    # correo posterior al último evento sí puede cambiar el estado (aunque retroceda)
+    r3 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("gm3", "X-STALE", status="cancelled", received_at="2027-01-01T00:00:00Z",
+            tracking_number="NOPE")]})  .json()["results"][0]
+    assert r3["action"] == "updated"
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["status"] == "cancelled"
+    assert o["tracking_number"] == "NOPE", "correo posterior: rige la regla normal " \
+        "(no nulo sobrescribe)"
+    assert len(o["events"]) == 2
+
+
+def test_parse_money_formatos():
+    from decimal import Decimal
+
+    from app.services import parse_money
+    assert parse_money("59,90") == Decimal("59.90")
+    assert parse_money("1.234,56") == Decimal("1234.56")
+    assert parse_money("1,234.56") == Decimal("1234.56")
+    assert parse_money("abc") is None
+    assert parse_money("12,345.678") is None
+    assert parse_money("1,23.456") is None
+    assert parse_money(59.9) == Decimal("59.90")
+    assert parse_money("59.90") == Decimal("59.90")
+    assert parse_money("") is None and parse_money(None) is None
+
+
+def test_total_coma_en_ingest(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("t1", "X-COMMA", status="confirmed", total="59,90")]}).json()["results"][0]
+    o = client.get(f"/api/orders/{r['order_id']}").json()
+    assert float(o["total"]) == 59.90
