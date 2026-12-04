@@ -53,7 +53,7 @@ Dominios aceptados (compara por sufijo de dominio, no por igualdad):
 |---|---|
 | `amazon` | `amazon.es`, `amazon.com`, `amazon.de`, `amazon.co.uk` |
 | `aliexpress` | `aliexpress.com`, `aliexpress.es` |
-| `shein` | `shein.com`, `shein.es` |
+| `shein` | `shein.com`, `shein.es`, `sheinnotice.com` |
 | `temu` | `temu.com` |
 | `ebay` | `ebay.es`, `ebay.com` |
 | `mediamarkt` | `mediamarkt.es` |
@@ -67,8 +67,12 @@ Dominios aceptados (compara por sufijo de dominio, no por igualdad):
 
 - Subdominios valen (`envios@mail.amazon.es`) porque comparas por sufijo dentro de la tabla.
 - Tienda no listada pero correo claramente transaccional con pedido: usa el dominio raíz en
-  minúsculas sin TLD (`mediamarkt`, `pccomponentes`). Usa `unknown` **solo** si el dominio no
+  minúsculas sin TLD (`mediamarkt`, `pccomponentes`). Exige además
+  `Authentication-Results` presentes sin `spf/dkim=fail` (sin esas cabeceras, descarta:
+  podría ser remitente falseado). Usa `unknown` **solo** si el dominio no
   identifica marca (`noreply@mail123.com`).
+- Aviso de transportista (GLS, ecoscooting…) con un pedido de **Amazon** identificable:
+  procésalo como `amazon`; sin referencia de tienda, descártalo.
 - No añadas tiendas nuevas a la tabla por tu cuenta; pídelo en el informe.
 
 **NUNCA envíes** un correo con estas señales (asunto o cuerpo):
@@ -132,8 +136,11 @@ Reglas de relleno:
 
 1. Busca el número de pedido junto a «pedido», «order», «nº», «#», o en el asunto.
    Patrón seguro: solo Amazon (`\b\d{3}-\d{7}-\d{7}\b`, p. ej. `402-1234567-1234567`). Para
-   el resto, usa el número alfanumérico de 10–20 caracteres que acompañe a «pedido/order» y
-   que **se repita** en el correo. No inventes patrones. Sin pedido → no envíes.
+   el resto, usa el número alfanumérico de 6–20 caracteres (número puro: mínimo 6 dígitos;
+   con separadores como `12-3`/`2.500`: mínimo 8) que acompañe a «pedido/order» y
+   que **se repita** en el correo. Asunto y cuerpo se analizan **por separado** (un asunto
+   acabado en «pedidos» no debe comerse la primera palabra del cuerpo). No inventes patrones.
+   Sin pedido → no envíes.
 2. Mapea el texto a un estado solo si es inequívoco:
 
    | texto | `status` |
@@ -160,6 +167,8 @@ Reglas de relleno:
   asunto ni un contador propio.
 - **Nunca** reutilices un `message_id` para contenido distinto.
 - Un correo con **dos pedidos distintos** son **dos** mensajes, con `<id>#1` y `<id>#2`.
+  Con **tres o más** refs distintas es un resumen/listado: descártalo entero (`digest`),
+  no mandes `#3` ni elijas una.
 - Un correo reenviado por un filtro tiene id nuevo y se trata como nuevo: no te reenvíes
   correos a ti mismo.
 - El `message_id` se ve en la interfaz. **Nunca** lo construyas con la dirección del usuario

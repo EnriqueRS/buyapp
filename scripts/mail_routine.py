@@ -24,9 +24,11 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from email import message_from_bytes, policy
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
+import math
 
 API = os.environ.get("BUYAPP_API", "http://127.0.0.1:8510/api/ingest")
 BATCH = 50
@@ -118,24 +120,92 @@ ES_MONTHS = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5,
 
 # ---------------------------------------------------------------- parsing puro
 
-def norm_amount(s):
-    """Importe de correo a número con punto; None si ambiguo o fuera de tope."""
-    s = str(s).strip().replace("\u00a0", "").replace(" ", "")
-    s = re.sub(r"[^\d.,-]", "", s)
-    if not s:
-        return None
-    if "," in s and "." in s:
-        s = s.replace(",", "") if s.rfind(",") < s.rfind(".") else \
-            s.replace(".", "").replace(",", ".")
-    elif "," in s:
-        if len(s.split(",")[1]) == 3:      # ambiguo (QA3): no lo mandamos
-            return None
-        s = s.replace(",", ".")
+def _raw_from(raw: bytes) -> str:
+    """Valor CRUDO del header From (con folded lines) desde los bytes, sin
+    depender del parser de email: policy='default' se INVENTA la dirección
+    cuando el display-name trae '@' sin comillas (en 3.12 descarta el
+    <addr> real; en 3.14 lo deja vacío). QA menor 4."""
     try:
-        v = float(s)
-    except ValueError:
+        cut = raw.find(b"\n\n")
+        head = (raw if cut == -1 else raw[:cut]).replace(b"\r\n", b"\n")
+        val = None
+        for ln in head.split(b"\n"):
+            if val is None:
+                if ln.lower().startswith(b"from:"):
+                    val = ln[5:].strip()
+            elif ln[:1] in (b" ", b"\t"):
+                val += b" " + ln.strip()
+            else:
+                break
+        return val.decode("utf-8", "replace") if val else ""
+    except Exception:
+        return ""
+
+
+def _addr_of(frm: str) -> str:
+    """Dirección real del From: parseaddr; si el header está mal formado
+    (display-name con @ sin comillas) se toma el último bloque <...>, que es
+    la dirección envelope según RFC (QA menor 4)."""
+    a = parseaddr(frm)[1]
+    if a:
+        return a.lower()
+    angles = re.findall(r"<\s*([^<>\s]+@[^<>\s]+)\s*>", frm)
+    if angles:
+        return angles[-1].lower()
+    m = re.search(r"[\w.+-]+@([\w.\-]+)", frm)
+    return f"x@{m.group(1)}".lower() if m else ""
+
+
+def norm_amount(s):
+    """Misma semántica que parse_money de la app (QA menor 3): el parser no
+    debe mandar lo que /api/ingest va a rechazar. Ambiguos ('21.900',
+    '1,234', '1.234'), no numéricos ('1e308'), no finitos o fuera del tope
+    de numeric(10,2) → None. Devuelve float con 2 decimales."""
+    s = str(s).strip().replace("\u00a0", "").replace(" ", "")
+    s = re.sub(r"(?i)(€|eur|usd|\$)", "", s).strip()
+    if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):
         return None
-    if not (v == v and abs(v) != float("inf")) or v <= 0 or v > 99_999_999.99:
+    has_c, has_d = "," in s, "." in s
+    if has_c and has_d:
+        dec = "," if s.rfind(",") > s.rfind(".") else "."
+        thou = "." if dec == "," else ","
+        head, _, frac = s.rpartition(dec)
+        groups = head.split(thou)
+        if len(groups) > 1 and not (
+            1 <= len(groups[0].lstrip("-")) <= 3
+            and all(len(g) == 3 and g.isdigit() for g in groups[1:])
+        ):
+            return None
+        if frac and (len(frac) > 2 or not frac.isdigit()):
+            return None
+        s = "".join(groups) + ("." + frac if frac else "")
+    elif has_c:
+        groups = s.split(",")
+        if len(groups) == 2:
+            if len(groups[1]) > 2:
+                return None                      # "1,234": ambiguo
+            s = groups[0] + "." + groups[1]
+        elif not (1 <= len(groups[0].lstrip("-")) <= 3
+                  and all(len(g) == 3 and g.isdigit() for g in groups[1:])):
+            return None
+        else:
+            s = "".join(groups)
+        if not re.fullmatch(r"-?\d*(\.\d*)?", s) or s in ("", "-", "."):
+            return None
+    elif has_d:
+        groups = s.split(".")
+        if len(groups) == 2 and len(groups[1]) > 2:
+            return None                          # "21.900": ambiguo (QA3)
+        if len(groups) > 2 and not (1 <= len(groups[0].lstrip("-")) <= 3
+                                    and all(len(g) == 3 for g in groups[1:])):
+            return None
+        if len(groups) > 2:
+            s = "".join(groups)
+    try:
+        v = float(Decimal(s).quantize(Decimal("0.01")))
+    except (InvalidOperation, ValueError):
+        return None
+    if not math.isfinite(v) or v <= 0 or abs(v) > 99_999_999.99:
         return None
     return round(v, 2)
 
@@ -150,8 +220,11 @@ def clean_ref(tok: str) -> str:
         return ""                                    # sin dígitos: palabra suelta
     if ISO_DATE.fullmatch(tok):
         return ""                                    # fechas no son refs
-    if re.fullmatch(r"\d[\d./\-]*", tok) and len(tok) < 8:
-        return ""                                    # "12-3", "2.500": medidas/fechas
+    if re.fullmatch(r"\d+", tok) and len(tok) < 6:
+        return ""                                    # "2026", "12345": fechas/años
+    if re.fullmatch(r"\d[\d./\-]*", tok) and re.search(r"[./\-]", tok) \
+            and len(tok) < 8:
+        return ""                                    # "12-3", "2.500": medidas
     if re.search(r"(?:color-scheme|stylesheet|mediaquery|https?|www)", tok, re.I):
         return ""
     if sum(c.isdigit() for c in tok) < 2 and not re.search(r"[A-Za-z]", tok):
@@ -173,24 +246,32 @@ def corroborated(ref: str, subject: str, body: str) -> bool:
 
 
 def find_refs(store, subject, body):
-    """Lista ordenada y deduplicada de order_refs admisibles (máx. 2)."""
-    text = subject + "\n" + body
+    """(refs admisibles, nº total de refs distintas). Asunto y cuerpo se
+    parsean POR SEPARADO (QA): concatenarlos con \\n permitía que el
+    separador del patrón se comiera la primera palabra del cuerpo cuando el
+    asunto terminaba en 'pedidos' — refs desplazadas o perdidas."""
     if store == "amazon":
-        refs = list(dict.fromkeys(REF_AMAZON.findall(subject))) or \
-            list(dict.fromkeys(REF_AMAZON.findall(text)))
-        return refs[:2], len(dict.fromkeys(REF_AMAZON.findall(text)))
+        s_refs = list(dict.fromkeys(REF_AMAZON.findall(subject)))
+        b_refs = list(dict.fromkeys(REF_AMAZON.findall(body)))
+        all_refs = s_refs + [r for r in b_refs if r not in s_refs]
+        return (s_refs or b_refs)[:2], len(all_refs)
     refs = []
-    for m in REF_KW.finditer(text):
-        cand = clean_ref(m.group(1))
-        if cand and cand not in refs and corroborated(cand, subject, body):
-            refs.append(cand)
+    for txt in (subject, body):
+        for m in REF_KW.finditer(txt):
+            cand = clean_ref(m.group(1))
+            if cand and cand not in refs and corroborated(cand, subject, body):
+                refs.append(cand)
+            if len(refs) >= 3:
+                break
         if len(refs) >= 3:
             break
     if not refs:  # asunto con token corroborado por el cuerpo
         for tok in ALNUM_TOK.findall(subject):
             cand = clean_ref(tok)
-            if cand and body.count(cand) >= 1 and re.search(
-                    r"pedidos?\b|orders?\b", text, re.I) and cand not in refs:
+            if cand and body.count(cand) >= 1 and (
+                    re.search(r"pedidos?\b|orders?\b", subject, re.I)
+                    or re.search(r"pedidos?\b|orders?\b", body, re.I)) \
+                    and cand not in refs:
                 refs.append(cand)
     return refs[:2], len(refs)
 
@@ -322,8 +403,11 @@ def build_messages(raw: bytes):
     if len(mid) > 100:
         mid = hashlib.sha256(mid.encode()).hexdigest()
     frm = str(msg.get("From", "") or "")
-    mdom = re.search(r"@([\w.\-]+)", frm)
-    dom = (mdom.group(1).lower() if mdom else "")
+    # dominio: desde el header From CRUDO (policy=default deforma los mal
+    # formados según versión — QA menor 4); sender visual: el decodificado
+    dom_src = _raw_from(raw) or frm
+    addr = _addr_of(dom_src)
+    dom = addr.rsplit("@", 1)[-1] if "@" in addr else ""
     if not dom:
         return [], "no_from_domain"
     authres = str(msg.get("Authentication-Results", "") or "").lower()
@@ -343,12 +427,17 @@ def build_messages(raw: bytes):
     if not store:
         if root in CARRIER_ROOTS:
             # excepción: un aviso de transporte que trae un pedido de Amazon
-            # identificable sí interesa (es de una tienda, no del transportista)
-            if REF_AMAZON.search(subject + "\n" + body):
+            # identificable SÍ interesa (es de una tienda, no del transportista)
+            if authres and REF_AMAZON.search(subject + "\n" + body):
                 store = "amazon"
             else:
                 return [], "carrier_notice"
         else:
+            # §5.1: dominio NO listado solo se acepta con cabeceras de
+            # autenticación visibles (Gmail siempre las pone en inbound);
+            # sin ellas puede ser remitente falseado (QA menor 5)
+            if not authres:
+                return [], "no_auth"
             if not TX_BODY.search(text):
                 return [], "not_transactional"
             store = root[:50] if root and root not in BANNED_NEWSTORE else None
@@ -434,16 +523,17 @@ BANNED_NEWSTORE = {"paypal", "loteriasyapuestas", "octopusenergy", "myinvestor",
                    "orange", "digio", "policia"}
 
 
+_TWO_PART_TLDS = {"co.uk", "com.br", "co.jp", "com.au", "co.in", "com.mx"}
+
+
 def _root_domain(dom):
-    parts = dom.split(".")
+    """Registrable: la etiqueta previa al TLD (maneja 2, 3, 4+ niveles y
+    TLDs compuestos). QA menor 2: antes 'x.e.tiffosi.com' devolvía 'e'."""
+    parts = [p for p in dom.lower().split(".") if p]
     if len(parts) < 2:
         return dom
-    if len(parts) >= 3 and ".".join(parts[-2:]) in ("co.uk", "com.br", "co.jp"):
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_PART_TLDS:
         return parts[-3]
-    if len(parts) >= 3 and parts[-3] in ("mail", "smtp", "notifications", "news",
-                                         "e", "m", "orders", "transactional",
-                                         "transaction", "shop", "email"):
-        return parts[-2] if len(parts) == 3 else parts[-3]
     return parts[-2]
 
 

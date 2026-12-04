@@ -106,10 +106,15 @@ INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300              # rea
 - Reglas duras: un mensaje por correo (dos refs válidas → sufijos `#1/#2`; tres o más
   se descarta como resumen); `order_ref` con dígitos y corroborado (junto a
   «pedido/order» o repetido en el correo), patrón fijo solo para Amazon
-  (`\d{3}-\d{7}-\d{7}`); descartes de marketing, opiniones, cuenta, facturas y avisos
+  (`\d{3}-\d{7}-\d{7}`); dominio no listado exige `Authentication-Results` sin fallos
+  (si no, descarte `no_auth`); descartes de marketing, opiniones, cuenta, facturas y avisos
   de transporte sin tienda; `items`/`eta`/`carrier`/`tracking` best-effort: si no
   salen claros, se omiten (nunca inventar). Resumen final: leídos, candidatos,
   acciones y descartes con motivo.
+- Si el export de un correo falla, ese id no avanza el cursor él solo: en cuanto otro correo
+  más nuevo se procese en la misma o posterior ejecución, queda saltado hasta `--fresh`
+  (o ventana mayor). Es deliberado para no reintentar en bucle; la idempotencia por
+  `message_id` hace seguro reprocesar.
 
 ## Tests
 

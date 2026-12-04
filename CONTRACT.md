@@ -90,7 +90,7 @@ Lista inicial; se amplía con correos reales, no con suposiciones.
 |---|---|
 | `amazon` | `amazon.es`, `amazon.com`, `amazon.de`, `amazon.co.uk` |
 | `aliexpress` | `aliexpress.com`, `aliexpress.es` |
-| `shein` | `shein.com`, `shein.es` |
+| `shein` | `shein.com`, `shein.es`, `sheinnotice.com` (dominio real observado) |
 | `temu` | `temu.com` |
 | `ebay` | `ebay.es`, `ebay.com` |
 | `mediamarkt` | `mediamarkt.es` |
@@ -106,7 +106,14 @@ Lista inicial; se amplía con correos reales, no con suposiciones.
   dominio**, no por igualdad exacta, pero solo con los dominios de la tabla.
 - **Tienda no listada**: si el correo es claramente transaccional y trae pedido, usar como
   `store` el dominio raíz en minúsculas sin TLD (`mediamarkt`, `pccomponentes`). `unknown` se
-  reserva para cuando el dominio no identifica ninguna marca (`noreply@mail123.com`).
+  reserva para cuando el dominio no identifica ninguna marca (`noreply@mail123.com`). Desde
+  la ronda QA 2026-12-04: una tienda no listada **además exige cabeceras
+  `Authentication-Results` visibles sin `spf/dkim=fail`** (Gmail las añade en todo inbound);
+  sin ellas puede ser remitente falseado y se descarta (`no_auth`). Los dominios de la tabla
+  no necesitan esa comprobación.
+- **Excepción de transportistas**: un aviso de empresa de transporte (GLS, ecoscooting, …)
+  que trae un `order_ref` **de Amazon** identificable se procesa como `amazon` (la referencia
+  fuerte lo vincula a una tienda); sin referencia de tienda, descarte normal (§5.2).
 - No añadir una tienda a esta tabla solo porque llegue un correo suyo: añadirla cuando el
   usuario quiera seguir sus pedidos.
 
@@ -126,6 +133,12 @@ Lista inicial; se amplía con correos reales, no con suposiciones.
 Si hay duda entre transaccional y promocional, **no enviar**. Es preferible perder una
 actualización a ensuciar el dashboard.
 
+**Regla asunto-manda** (implementada tras QA 2026-12-04): los transaccionales reales llevan
+pie de ofertas en el cuerpo, así que las señales de marketing **del cuerpo** solo descartan si
+el asunto no es explícitamente de pedido («pedido/order/enviado/entregado/shipped/delivered»);
+las señales del **asunto** (marketing, opiniones, cuenta) descartan siempre — «Valora tu
+compra 402-…» con referencia válida sigue siendo una opinión y se descarta.
+
 ### 5.3 De dónde se lee
 
 - Solo la **bandeja de entrada** o una etiqueta/carpeta dedicada (p. ej. `Compras`).
@@ -139,8 +152,14 @@ actualización a ensuciar el dashboard.
 2. Extraer `store` (tabla §5.1) y `order_ref`. El número de pedido aparece normalmente junto a
    «pedido», «order», «nº», «#», o en el asunto. Patrón seguro solo para Amazon
    (`\b\d{3}-\d{7}-\d{7}\b`, p. ej. `402-1234567-1234567`); para el resto, usar el número
-   alfanumérico de 10–20 caracteres que acompañe a «pedido/order», validado contra el propio
-   correo (la misma cadena en asunto y cuerpo). Los patrones se amplían con correos reales:
+   alfanumérico de 6–20 caracteres que acompañe a «pedido/order», validado contra el propio
+   correo (la misma cadena en asunto y cuerpo). Longitudes típicas en pruebas: `7654321` (7,
+   ysabelmora), `GSO9ZZ0000ZZZ01` (15, SHEIN), `Z5428000000` (11, z2u); el mínimo para un
+   número **puro** es 6 dígitos y los tokens con separadores (`12-3`, `2.500`) piden 8
+   caracteres — medidas y fechas no son refs. Asunto y cuerpo se parsean **por separado** y
+   cada candidato se corrobora contra ambos (QA 2026-12-04: concatenarlos con `\n` hacía que
+   un asunto acabado en «pedidos» se comiera la primera palabra del cuerpo y desplazara o
+   perdiera refs). Los patrones se amplían con correos reales:
    **no inventar uno**. Sin `order_ref` no hay pedido: **no enviar el mensaje**; si se envía,
    la app lo rechaza igualmente.
 3. Mapear el texto a un estado canónico. Si el correo no dice nada claro sobre el estado,
@@ -161,11 +180,15 @@ actualización a ensuciar el dashboard.
    Un correo promocional o de recomendaciones no es un cambio de estado.
 4. Fechas siempre en ISO 8601 con zona (`2026-12-04T09:12:00Z`). Si el correo solo trae
    "4 de diciembre", completar el año y enviar solo la fecha (`eta_date: 2026-12-04`).
-5. Importes: convertir coma decimal a punto, quitar `€`/`$` y separadores de miles.
+5. Importes: convertir coma decimal a punto, quitar `€`/`$` y separadores de miles. Un
+   separador único con 3 decimales (`21.900`, `1,234`) es ambiguo: **se omite** el campo (la
+   app lo rechazaría igual; `norm_amount` replica `parse_money`).
 6. Un correo con **dos pedidos distintos** genera **dos** mensajes, cada uno con su
    `order_ref` y el mismo `message_id` base más un sufijo (`<Message-ID>#1`, `<Message-ID>#2`),
    porque el `message_id` es la clave de idempotencia (§9) y no puede repetirse entre dos
-   mensajes de contenido distinto.
+   mensajes de contenido distinto. Con **tres o más** refs distintas el correo es un resumen
+   o listado de cuenta, no un pedido: se **descarta entero** (`digest`) — no se mandan `#3`
+   ni se elige una.
 
 ## 7. Estados: orden y fuera de secuencia
 
@@ -246,7 +269,8 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
   (o dejarlos); no se manda el mismo correo con otro `message_id` para forzar el cambio, porque
   eso sería un correo distinto y ensuciaría el histórico.
 - Un `message_id` **no se reutiliza jamás** para contenido distinto. Si un correo necesita
-  varios mensajes (§6.6), van con sufijo `#1`, `#2`.
+  varios mensajes (§6.6), van con sufijo `#1`, `#2`. Tres o más refs distintas hacen del
+  correo un resumen: descarte `digest`, sin sufijos (§6.6).
 
 ### 9.4 Cursor de la rutina
 
@@ -270,6 +294,15 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
 
 - `subject` y `sender` solo se muestran en el desplegable cerrado "Correo de origen" del
   detalle del pedido (datos escapados; nada de ellos participa en reglas).
+- **Leer un correo lo marca como leído** (himalaya no tiene export de solo lectura, tampoco
+  `--dry-run`): la rutina intenta restaurar UNREAD tras cada export, pero es best-effort y
+  puede haber correos que queden marcados si el proceso muere a mitad.
+- **Fallo de export**: un correo que no se puede descargar no se reintenta para siempre —
+  en cuanto otro correo más nuevo avance el cursor, ese id queda saltado. Para recuperarlo:
+  `--fresh` (relee la ventana) o bajar `--window-days`; la idempotencia por `message_id`
+  hace seguro el reproceso.
+- Tiendas nuevas sin `Authentication-Results` visibles se descartan (`no_auth`): la rutina no
+  audita SPF/DKIM por su cuenta, confía en lo que el proveedor anota al recibir.
 - Si un correo trae dos pedidos distintos, enviar **dos** mensajes, uno por `order_ref` (§6.6).
 - Si un correo trae un pedido cuya `store` no está en la lista conocida, usar el dominio real
   en minúsculas (`mediamarkt`, `pccomponentes`, …) en vez de `unknown`; `unknown` se reserva

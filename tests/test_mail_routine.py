@@ -4,7 +4,8 @@ nunca la BD."""
 from scripts import mail_routine as mr
 
 
-def mail(subject, frm, mid, date, body=None, html=None, auth=None):
+def mail(subject, frm, mid, date, body=None, html=None,
+         auth="spf=pass dkim=pass"):
     hdrs = [f"Message-ID: {mid}", f"From: {frm}", "To: Destinatario <user@example.org>",
             f"Subject: {subject}", f"Date: {date}", "MIME-Version: 1.0"]
     if auth:
@@ -268,6 +269,90 @@ def test_ecoscooting_descartado_y_amazon_rescatado():
     assert drop2 is None and msgs2[0]["store"] == "amazon"
     assert msgs2[0]["order_ref"] == "402-5555555-5555555"
     assert msgs2[0]["status"] == "out_for_delivery"
+
+
+def test_asunto_acabado_en_pedido_no_devora_cuerpo():
+    # QA repro (a): asunto termina en 'pedidos' + 3 refs reales → digest
+    # (con subject+body concatenados, el separador del patrón se comía la
+    # primera palabra del cuerpo y solo veía 2 refs → #1/#2 desplazados)
+    raw = mail("Confirmación de pedidos", "Temu <news@temu.com>",
+               "<qa-a@temu.com>", "Fri, 04 Dec 2026 09:00:00 +0100",
+               body="pedido 10203040\npedido 50607080\npedido 90909192")
+    msgs, drop = mr.build_messages(raw)
+    assert msgs == [] and drop == "digest"
+    # QA repro (b): asunto terminado en 'pedido' + ref en la primera línea
+    raw2 = mail("Sobre tu pedido", "Temu <news@temu.com>",
+                "<qa-b@temu.com>", "Fri, 04 Dec 2026 09:00:00 +0100",
+                body="pedido 149202457782234 enviado")
+    msgs2, drop2 = mr.build_messages(raw2)
+    assert drop2 is None and len(msgs2) == 1
+    assert msgs2[0]["order_ref"] == "149202457782234"
+    # 3 refs con asunto acabado en 'pedidos' → digest (caso pedido por QA)
+    refs = [10203040, 50607080, 90909192]
+    for perm in (refs, refs[::-1], [refs[1], refs[2], refs[0]]):
+        raw3 = mail("Tus pedidos", "Temu <news@temu.com>",
+                    f"<qa-c{perm[0]}@temu.com>", "Fri, 04 Dec 2026 09:00:00 +0100",
+                    body="\n".join(f"pedido {r} enviado" for r in perm))
+        msgs3, drop3 = mr.build_messages(raw3)
+        assert drop3 == "digest", f"{perm}: {drop3}"
+
+
+def test_ref_ysabelmora_7_digitos():
+    # QA menor 1: '7654321' es una ref sintética de tienda nueva; el mínimo de
+    # números sueltos baja a 6, con la corroboración intacta
+    raw = mail("Confirmación de tu pedido 7654321",
+               "ysabelmora <shop@ysabelmora.com>", "<ym-1@ysabelmora.com>",
+               "Fri, 04 Dec 2026 09:00:00 +0100",
+               body="Gracias por tu pedido 7654321. Total 92,00 €")
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None and msgs[0]["order_ref"] == "7654321"
+    assert msgs[0]["total"] == 92.0
+    assert mr.clean_ref("7654321") == "7654321"
+    assert mr.clean_ref("12345") == ""          # 5 dígitos: sigue basura
+    assert mr.clean_ref("12-345") == ""         # medida con separador <8
+    assert mr.clean_ref("2026") == ""
+
+
+def test_root_domain_todos_los_niveles():
+    # QA menor 2
+    assert mr._root_domain("x.e.tiffosi.com") == "tiffosi"
+    assert mr._root_domain("mail.tiffosi.com") == "tiffosi"
+    assert mr._root_domain("tiffosi.com") == "tiffosi"
+    assert mr._root_domain("www.shein.co.uk") == "shein"
+    assert mr._root_domain("a.b.service.ecoscooting.com") == "ecoscooting"
+
+
+def test_norm_amount_igual_que_la_app():
+    # QA menor 3: nada que /api/ingest fuera a rechazar o malinterpretar
+    assert mr.norm_amount("21.900") is None      # ambiguo, igual que parse_money
+    assert mr.norm_amount("1e308") is None
+    assert mr.norm_amount("1,234") is None
+    assert mr.norm_amount("59,90") == 59.9
+    assert mr.norm_amount("1.234,56") == 1234.56
+    assert mr.norm_amount("1,234.56") == 1234.56
+    assert mr.norm_amount("100000000") is None   # fuera de numeric(10,2)
+    assert mr.norm_amount("99999999.99") == 99999999.99
+
+
+def test_from_con_arroba_en_display_name():
+    # QA menor 4: el '@' del nombre no debe desviar el dominio
+    raw = mail("Tu pedido 402-1234567-1234567 enviado",
+               "ofertas@hoy <news@temu.com>", "<at-1@temu.com>",
+               "Fri, 04 Dec 2026 09:00:00 +0100",
+               body="Pedido 402-1234567-1234567 en camino")
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None and msgs[0]["store"] == "temu"
+
+
+def test_tienda_nueva_sin_auth_descartada():
+    # QA menor 5: §5.1 alineado con el contrato — dominio no listado sin
+    # Authentication-Results visibles no pasa
+    raw = mail("Confirmación de pedido GC99887766",
+               "GrandCity <pedidos@grandcity.es>", "<gc-noauth@grandcity.es>",
+               "Wed, 02 Dec 2026 12:00:00 +0100",
+               body="Gracias por tu pedido. Pedido GC99887766", auth="")
+    msgs, drop = mr.build_messages(raw)
+    assert msgs == [] and drop == "no_auth"
 
 
 def test_dry_run_sin_red(monkeypatch, capsys, tmp_path):

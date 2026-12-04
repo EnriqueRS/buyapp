@@ -50,6 +50,19 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- `find_refs` (QA mayor): asunto y cuerpo se parsean POR SEPARADO (antes
+  `subject + "\n" + body` permitía que un asunto acabado en «pedidos» cruzara
+  el salto de línea y devorara la primera palabra del cuerpo → refs perdidas o
+  desplazadas, el síntoma original del backfill). Digests (3+ refs) detectan
+  ya los dos casos; tests con los repros exactos de QA.
+- Menores QA del parser: `clean_ref` admite números puros desde 6 dígitos
+  (`7654321`) manteniendo el rechazo de medidas/fechas;
+  `_root_domain` correcto para 4+ niveles (`x.e.tiffosi.com→tiffosi`);
+  `norm_amount` replica `parse_money` (ambiguos `21.900`/`1e308`→None, quita
+  `€`) para no mandar lo que la app rechazaría; `From` leído del header crudo
+  (un '@' en el display-name no desvía la tienda — policy=default lo deforma
+  distinto según versión de Python); dominio no listado sin
+  `Authentication-Results` → descarte `no_auth` (alineado con CONTRACT §5.1).
 - ReDoS en el parser de la rutina (Security B1): `_body_text` usaba un regex con
   backtracking para bloques `<style>/<script>` (cuadrático con miles de aperturas
   sin cerrar — medido >300 s para 1,2 MB). Sustituido por `_strip_html` lineal con
