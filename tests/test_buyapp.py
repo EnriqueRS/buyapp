@@ -259,6 +259,19 @@ def test_parse_money_formatos():
     assert parse_money(0) == Decimal("0.00")
 
 
+def test_parse_money_entero_enorme_no_revienta():
+    # N14 (Security, bajo preexistente): un int enorme (10^400) hacía que
+    # math.isfinite lanzara OverflowError al convertirlo a float y el mensaje
+    # reventara; ahora devuelve None. El resto de formas siguen como estaban.
+    from decimal import Decimal
+
+    from app.services import parse_money
+    assert parse_money(10 ** 400) is None
+    assert parse_money(float("1e400")) is None      # inf → None (ya lo era)
+    assert parse_money("1" + "0" * 400) is None     # string enorme → None
+    assert parse_money(59.9) == Decimal("59.90")    # lo normal intacto
+
+
 def test_total_coma_en_ingest(client, auth):
     r = client.post("/api/ingest", headers=auth, json={"messages": [
         msg("t1", "X-COMMA", status="confirmed", total="59,90")]}).json()["results"][0]
@@ -672,6 +685,11 @@ def test_reprocess_message_id_inexistente_rechaza(client, auth):
         msg("rp-nuevo", "X-REPROC-NUEVO", reprocess=True,
             total=10.0)]}).json()["results"][0]
     assert r["action"] == "rejected"
+    # N14b: y no se convierte en un pedido nuevo (creación arbitraria)
+    found = client.get("/api/orders",
+                       params={"store": TEST_STORE,
+                               "q": "X-REPROC-NUEVO"}).json()["orders"]
+    assert found == []
 
 
 def test_reprocess_actualiza_huecos_y_sale_de_skipped(client, auth):

@@ -97,7 +97,10 @@ set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
   `personal,work`), `--dry-run` (imprime lo que enviaría; no avanza el
   cursor ni toca la BD), `--limit` (máx. correos leídos, por defecto 200), `--budget`
   (segundos por ejecución), `--window-days`, `--fresh` (ignora cursor), `--state`
-  (por defecto `~/.local/state/buyapp/routine_state.json`).
+  (por defecto `~/.local/state/buyapp/routine_state.json`), `--reprocess` (N14b:
+  manda `reprocess: true` a cada mensaje para rellenar huecos de pedidos ya
+  creados; úsalo con `--fresh` para reparar desde el buzón; con `--dry-run` no
+  envía nada y sin él no cambia nada).
 - **Cola de espera LLM**: si el parser saca tienda y referencia pero le falta el
   importe o los artículos, el correo NO se postea: entra en
   `~/.local/state/buyapp/pending.json` (modo 600, máx. 50 entradas, texto

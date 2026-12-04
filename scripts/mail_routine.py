@@ -1297,16 +1297,24 @@ def run(account, folder, args, state, token, summary, qentries=None):
                 print(json.dumps(m, ensure_ascii=False))
             pending = []
         elif len(pending) >= BATCH:
-            _flush(pending, token, summary)
+            _flush(pending, token, summary,
+                   reprocess=getattr(args, "reprocess", False))
             pending = []
     if pending and not args.dry_run:
-        _flush(pending, token, summary)
+        _flush(pending, token, summary,
+               reprocess=getattr(args, "reprocess", False))
     if not args.dry_run and not summary.get("post_fail"):
         acc["last_uid"] = new_max
     return summary
 
 
-def _flush(msgs, token, summary):
+def _flush(msgs, token, summary, reprocess=False):
+    # N14b: con --reprocess cada mensaje se envía con reprocess:true para que
+    # el ingest rellene huecos de pedidos ya creados en vez de responder
+    # skipped. Los guards del servidor siguen: nulos no sobrescriben,
+    # monotonía, y un mensaje jamás procesado se rechaza (no se crea).
+    if reprocess:
+        msgs = [dict(m, reprocess=True) for m in msgs]
     res, err = post_batch(token, msgs)
     if err:
         summary["post_fail"] = True
@@ -1430,6 +1438,9 @@ def main(argv=None):
                     help="días hacia atrás a re-leer tras el cursor")
     ap.add_argument("--fresh", action="store_true",
                     help="ignora el cursor (relee 7 días; la app dira skipped)")
+    ap.add_argument("--reprocess", action="store_true",
+                    help="N14b: envía reprocess:true al ingest para rellenar "
+                         "huecos de pedidos ya creados (úsalo con --fresh)")
     ap.add_argument("--state", default=str(STATE_DEFAULT))
     ap.add_argument("--no-defer", action="store_true",
                     help="posta directamente, sin la cola de espera LLM")

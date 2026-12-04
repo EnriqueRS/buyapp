@@ -1468,3 +1468,32 @@ def test_cap_no_confirmado_cuenta_motivo(monkeypatch):
     assert cap["posteados"] == []
     assert cap["perdidas"] == ["<m0@x.es>"]
     assert cap["motivos"] and "ya procesado" in cap["motivos"][0]
+
+
+# ---- N14b: --reprocess en el run normal (reparar pedidos existentes)
+
+def test_run_sin_reprocess_no_manda_reprocess(monkeypatch, tmp_path):
+    # N14b: sin el flag, los mensajes se envían tal cual — nada de reprocess
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AMZ_OK})
+    assert rc == 0 and len(posted) == 1
+    assert "reprocess" not in posted[0]
+
+
+def test_run_con_reprocess_manda_reprocess_true(monkeypatch, tmp_path):
+    # N14b: con --reprocess cada mensaje posteo lleva reprocess:true para que
+    # el ingest rellene huecos del pedido ya creado en vez de responder skipped
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AMZ_OK},
+                           extra=("--reprocess",))
+    assert rc == 0 and len(posted) == 1
+    assert posted[0]["reprocess"] is True
+    # el resto del mensaje no se toca (idempotencia por message_id intacta)
+    assert posted[0]["message_id"]
+
+
+def test_reprocess_dry_run_no_escribe(monkeypatch, tmp_path):
+    # N14b: --reprocess con --dry-run no postea ni escribe (dry-run manda)
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AMZ_OK},
+                           extra=("--reprocess", "--dry-run"))
+    assert rc == 0 and posted == []          # no se envió nada
+    assert not (tmp_path / "pending.json").exists()
+    assert not (tmp_path / "st.json").exists()

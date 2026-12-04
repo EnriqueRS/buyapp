@@ -134,15 +134,17 @@ def parse_money(value: Any) -> Decimal | None:
       NUMERIC NaN reventaba luego el encoder JSON de las listas (500 permanente)
     - |valor| > 99999999.99 (máximo de numeric(10,2)) → None (QA3): el INSERT
       desbordaba y el mensaje salía con "error interno"
+    - enteros enormes (10^400) → None (N14, Security): math.isfinite lanzaba
+      OverflowError al convertir el int a float y el mensaje reventaba
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value):
-            return None
         try:
+            if not math.isfinite(value):
+                return None
             return _money_out(Decimal(str(value)).quantize(Decimal("0.01")))
-        except (InvalidOperation, ValueError):
+        except (OverflowError, InvalidOperation, ValueError):
             return None
     s = str(value).strip().replace("\u00a0", "").replace(" ", "")
     if not s or not re.fullmatch(r"-?[\d.,]*\d[\d.,]*", s):

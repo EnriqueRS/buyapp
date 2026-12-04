@@ -27,6 +27,12 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   nulos no sobrescriben, guard de monotonía y piso de estados; sin `message_id`
   o con uno nunca procesado → `rejected`. La rutina lo envía cuando el post de
   una propuesta de la cola devuelve `skipped` (segunda intentona).
+- Flag `--reprocess` en la rutina de correo (N14b): al reenviar con `--fresh`,
+  cada mensaje se manda al ingest con `reprocess: true` para rellenar los huecos
+  de pedidos ya creados (importe/artículos que el parser ya extrae) en vez de
+  que el servidor responda `skipped`. Sin el flag nada cambia; con `--dry-run`
+  no se envía nada. Los guards del servidor siguen: nulos no sobrescriben,
+  monotonía y piso de estados, y un mensaje jamás procesado se rechaza.
 - Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
   (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
   con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en
@@ -63,6 +69,10 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- `parse_money` (N14, Security, bajo preexistente): un entero enorme (10^400)
+  hacía que `math.isfinite` lanzara `OverflowError` al convertirlo a float y el
+  mensaje reventaba en vez de descartarse. Ahora `parse_money` lo captura y
+  devuelve `None`; el resto de formatos y el límite de `numeric(10,2)` no cambian.
 - Parser de estado (N13b, Security): las negaciones en pasado se leían como
   entrega hecha — 'no se ha entregado', 'no ha sido entregado todavía' o
   'no entregado' casaban 'entregado' y devolvían `delivered`, el correo
