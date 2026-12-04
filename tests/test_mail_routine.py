@@ -537,6 +537,21 @@ SIN_ITEMS = mail(
     "<q-2@temu.com>", "Thu, 03 Dec 2026 20:00:00 +0100",
     body="Pedido TM20261201987654 enviado. Total: 15,98 €")
 
+# N11: aviso de envío (status extraído, sin importe por naturaleza) → se
+# postea tal cual, no se encola.
+AVISO_ENVIO = mail(
+    "Enviado: tu pedido TM20261201987654", "Temu <order-noreply@temu.com>",
+    "<aviso-envio@temu.com>", "Fri, 04 Dec 2026 08:00:00 +0100",
+    body="Tu pedido TM20261201987654 ha sido enviado.\n"
+         "Transportista: SEUR\nNúmero de seguimiento: SEU123456789ES\n")
+
+# N11: confirmación de pedido sin status, sin importe ni items → se encola.
+CONF_SIN_STATUS = mail(
+    "Confirmación de pedido QW555444333",
+    "Tienda Demo <pedidos@tienda-demo.es>", "<conf-sin-status@tienda-demo.es>",
+    "Fri, 04 Dec 2026 09:00:00 +0100",
+    body="Pedido QW555444333 registrado.\n")
+
 
 def _fake_run(monkeypatch, tmp_path, raws, extra=()):
     """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados)."""
@@ -605,6 +620,143 @@ def test_cola_encola_sin_articulos(monkeypatch, tmp_path, capsys):
     e = mr.load_pending(tmp_path / "pending.json")[0]
     assert e["reason"] == "falta_articulos"
     assert e["msg"]["total"] == 15.98          # el importe sí está
+
+
+# ------------------------------------------------------------------ N11 avisos
+
+def test_defer_reason_avisos_vs_confirmaciones():
+    # N11 matriz unitaria: avisos de envío → no encolar; confirmaciones → encolar
+    # (a) aviso con status/tracking/carrier o asunto de aviso, sin importe
+    assert mr.defer_reason({"status": "shipped"}) is None
+    assert mr.defer_reason({"status": "delivered"}) is None
+    assert mr.defer_reason({"tracking_number": "T1"}) is None
+    assert mr.defer_reason({"carrier": "SEUR"}) is None
+    assert mr.defer_reason({"subject": "Paquete listo para recogida"}) is None
+    assert mr.defer_reason({"subject": "Se han recogido los pedidos"}) is None
+    # (b) confirmación sin status/importe/items → SÍ encolar
+    assert mr.defer_reason(
+        {"subject": "Confirmación de pedido QW1"}) == "falta_importe"
+    # 'confirmed' no es aviso: es una confirmación de pedido
+    assert mr.defer_reason({"status": "confirmed"}) == "falta_importe"
+    # (c) total presente sin items → SÍ encolar (aunque sea un aviso)
+    assert mr.defer_reason({"total": 10.0}) == "falta_articulos"
+    assert mr.defer_reason({"status": "shipped", "total": 10.0}) == \
+        "falta_articulos"
+    # completo → se postea directo
+    assert mr.defer_reason({"total": 10.0,
+                            "items": [{"name": "x"}]}) is None
+
+
+def test_aviso_envio_no_encola_se_postea_tal_cual(monkeypatch, tmp_path):
+    # (a) aviso de envío con ref, sin importe y con status → se postea tal
+    # cual; nunca se inventan campos
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO})
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == "<aviso-envio@temu.com>"
+    assert posted[0]["status"] == "shipped"
+    assert posted[0]["order_ref"] == "TM20261201987654"
+    assert "total" not in posted[0]
+    assert "items" not in posted[0]
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_confirmacion_sin_status_encola(monkeypatch, tmp_path, capsys):
+    # (b) confirmación sin status, sin importe ni items → SÍ se encola
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": CONF_SIN_STATUS})
+    assert rc == 0 and posted == []
+    out = capsys.readouterr().out
+    assert "falta_importe" in out
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "falta_importe"
+    assert "total" not in e["msg"]              # lo no extraído, vacío
+
+
+def test_confirmacion_con_total_sin_items_encola(monkeypatch, tmp_path,
+                                                 capsys):
+    # (c) total presente sin items → SÍ se encola (falta_articulos)
+    raw = mail(
+        "Pedido QW666555444 confirmado",
+        "Tienda Demo <pedidos@tienda-demo.es>", "<conf-total@tienda-demo.es>",
+        "Fri, 04 Dec 2026 10:00:00 +0100",
+        body="Pedido QW666555444 confirmado.\nTotal: 23,50 €\n")
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": raw})
+    assert rc == 0 and posted == []
+    assert "falta_articulos" in capsys.readouterr().out
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "falta_articulos"
+    assert e["msg"]["total"] == 23.5
+
+
+def test_reeval_cola_posta_avisos_que_ya_no_aplican(monkeypatch, tmp_path,
+                                                    capsys):
+    # (d) entrada vieja: aviso encolado como falta_importe antes de la regla
+    # N11 → la reevaluación al cargar lo postea tal cual, lo saca y lo cuenta
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "falta_importe")   # entrada vieja
+    assert mr.load_pending(tmp_path / "pending.json")
+    rc = mr.main(["--account", "cuenta-fake",
+                  "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == m["message_id"]
+    assert "total" not in posted[0]               # tal cual, sin inventar
+    assert mr.load_pending(tmp_path / "pending.json") == []   # salió
+    out = capsys.readouterr().out
+    assert "reeval: posteados=1" in out and "fallidos=0" in out
+
+
+def test_reeval_post_fallido_mantiene_entrada(monkeypatch, tmp_path, capsys):
+    # (d') reevaluación con post fallido → la entrada se mantiene, cuenta como
+    # 'fallido' y rc=0 (el timeout de 6 h la reintentará/postea tal cual)
+    def fail_post(token, msgs):
+        return None, "network_fail"
+
+    monkeypatch.setattr(mr, "post_batch", fail_post)
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "falta_importe")
+    rc = mr.main(["--account", "cuenta-fake",
+                  "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "reeval: posteados=0" in out and "fallidos=1" in out
+    assert [e["message_id"] for e in
+            mr.load_pending(tmp_path / "pending.json")] == [m["message_id"]]
+
+
+def test_reeval_no_toca_entradas_que_siguen_aplican(monkeypatch, tmp_path,
+                                                     capsys):
+    # (e) SIN_TOTAL sigue siendo falta_importe (confirmación, no aviso) → la
+    # reevaluación no lo toca; el resto del comportamiento no cambia
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    rc = mr.main(["--account", "cuenta-fake",
+                  "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert posted == []
+    assert "reeval:" not in capsys.readouterr().out   # nada que contar
+    assert [e["message_id"] for e in
+            mr.load_pending(tmp_path / "pending.json")] == [m["message_id"]]
 
 
 def test_no_defer_postea_directo(monkeypatch, tmp_path):

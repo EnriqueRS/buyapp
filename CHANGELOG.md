@@ -57,6 +57,17 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Cola de espera (N11): los avisos de envío/recogida/entrega se encolaban
+  cuando faltaba el importe (9 de 11 entradas en una pasada real) y cada uno
+  gastaba hasta 3 llamadas al LLM para acabar posteado sin campos. Ahora un
+  aviso de estado (status de envío, tracking/carrier extraídos, o asunto de
+  aviso) NO se encola: se postea tal cual aunque falte el importe.
+  `falta_importe` solo si el correo no es aviso y no se extrajo status ni
+  tracking (parece confirmación de pedido); `falta_articulos` solo si hay
+  total y no hay items. Al cargar la cola se reevalúa el motivo de cada
+  entrada: las que ya no cumplen criterio se postean tal cual en ese mismo
+  run y salen, contándose en el resumen (`reeval: posteados=N fallidos=M`);
+  lo que no se extrajo sigue vacío, nunca se inventa.
 - Cola de espera (N10): el tope del enqueue (50 entradas) descartaba las más
   viejas sin postear ni contar (rc=0) — con la API caída y una ráfaga de más
   de 50 correos aplazados se perdían correos en silencio. Ahora, al llenarse

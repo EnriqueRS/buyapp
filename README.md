@@ -123,6 +123,15 @@ set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
     retira pero cuenta como `perdida` en el resumen (`cap: posteados=N
     perdidas=M`, solo contadores) y el run devuelve rc≠0 — ningún descarte
     silencioso.
+  - Avisos de estado (N11): un aviso de envío/recogida/entrega (status de
+    envío, tracking/carrier extraídos, o asunto de aviso) NO se encola aunque
+    falte el importe: actualiza estado/seguimiento, no es un pedido nuevo —
+    se postea tal cual. `falta_importe` solo si parece confirmación de pedido
+    (sin status ni tracking); `falta_articulos` solo si hay total y no hay
+    items. Al cargar la cola se reevalúa el motivo: lo que ya no cumple
+    criterio se postea tal cual en ese mismo run y sale, contándose en el
+    resumen (`reeval: posteados=N fallidos=M`); lo que no se extrajo sigue
+    vacío, nunca se inventa.
   - `--no-defer`: desactiva la cola y postea directamente (el timeout
     automático sigue drenando lo que ya estuviera en cola; `--dry-run` nunca
     escribe la cola).

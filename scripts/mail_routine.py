@@ -45,6 +45,10 @@ STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
 # 'perdida' (rc≠0) y se mantiene en la cola — nunca se borra en silencio.
 # Tope de 50 entradas en el enqueue (N10): al llenarse, la más vieja se
 # postea tal cual; si el post falla se retira contándola 'perdida' (rc≠0).
+# N11: los avisos de estado de envío/recogida/entrega NO se encolan aunque
+# falte el importe (actualizan estado/seguimiento, no son pedidos nuevos);
+# al cargar la cola se reevalúa el motivo: lo que ya no aplica se postea
+# tal cual en ese mismo run y sale, contándolo en el resumen.
 PENDING_DEFAULT = Path.home() / ".local/state/buyapp/pending.json"
 PENDING_TTL = 24 * 3600
 PENDING_MAX = 50
@@ -758,12 +762,50 @@ def message_id_for(raw_mid: str) -> str:
 
 # ------------------------------------------------------- cola de espera LLM
 
+# N11: estados de aviso de envío/recogida/entrega. Estos correos actualizan
+# estado/seguimiento, no son pedidos nuevos: se postean tal cual aunque
+# falte el importe (cada aviso gastaba hasta 3 llamadas al LLM para acabar
+# posteado sin campos). 'confirmed' NO está: esa SÍ es una confirmación de
+# pedido y si le falta importe/artículos se encola.
+NOTICE_STATUSES = frozenset({"shipped", "delivered", "out_for_delivery",
+                             "preparing", "returned", "cancelled"})
+# Asunto de aviso como respaldo cuando el parser no extrajo status ni
+# tracking ("Paquete listo para recogida", "Se han recogido" no casan con
+# status_for). Solo se consulta sin status: 'confirmed' manda siempre.
+NOTICE_SUBJECT_RE = re.compile(
+    r"enviad|env[ií]o|recog|entreg|reparto|devuelt|cancelad|reembols|"
+    r"shipped|deliver|dispatch|tracking|seguimiento|paquete|collection|"
+    r"pickup|parcel", re.I)
+
+
+def _is_notice(msg):
+    """True si el correo es un aviso de estado de envío/recogida/entrega
+    (N11): status de envío, tracking/carrier extraídos, o asunto de aviso.
+    status='confirmed' nunca es aviso (es una confirmación de pedido)."""
+    st = msg.get("status")
+    if st == "confirmed":
+        return False
+    if st in NOTICE_STATUSES:
+        return True
+    if msg.get("tracking_number") or msg.get("tracking_url") \
+            or msg.get("carrier"):
+        return True
+    return bool(NOTICE_SUBJECT_RE.search(str(msg.get("subject") or "")))
+
+
 def defer_reason(msg):
     """Por qué un mensaje espera en la cola en vez de postearse: al parser
     determinista se le escapó el importe o los artículos (tienda y ref ya
-    salieron). None si el mensaje está completo."""
+    salieron). None si el mensaje está completo o es un aviso de envío
+    (N11: el aviso actualiza estado/seguimiento, no es un pedido nuevo —
+    se postea tal cual aunque falte el importe).
+
+    · falta_importe: solo si NO es aviso y no se extrajo status/tracking
+      (parece una confirmación de pedido).
+    · falta_articulos: solo si hay total y no hay items.
+    Nunca se inventa: lo que no se extrajo sigue vacío."""
     if msg.get("total") is None:
-        return "falta_importe"
+        return None if _is_notice(msg) else "falta_importe"
     if not msg.get("items"):
         return "falta_articulos"
     return None
@@ -985,6 +1027,34 @@ def _timeout_pass(entries, now, post_fn):
             failed.append(e["message_id"])
             rest.append(e)
     return posted, failed, lost, rest
+
+
+def _reeval_pass(entries, post_fn):
+    """(posteados, fallidos, resto) — N11: reevalúa el motivo al cargar la cola.
+    Las entradas que ya no cumplen el criterio de encolado (p. ej. se
+    encolaron como falta_importe antes de las reglas de avisos o el parser
+    ya extrajo sus campos) se postean tal cual en ese mismo run y se sacan:
+    no hay que esperar 6 horas al timeout y no se pierden datos. Si el post
+    falla → la entrada se mantiene (se reintenta; el timeout de 6 h la
+    postea tal cual) y se cuenta como 'fallido'. Basura sin message_id se
+    deja al timeout.
+    """
+    posted, failed, rest = [], [], []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("message_id"):
+            rest.append(e)
+            continue
+        msg = e.get("msg") or _msg_from_entry(e)
+        if defer_reason(msg) is not None:
+            rest.append(e)
+            continue
+        _res, perr = post_fn([dict(msg)])
+        if not perr:
+            posted.append(e["message_id"])
+        else:
+            failed.append(e["message_id"])
+            rest.append(e)
+    return posted, failed, rest
 
 
 # ---------------------------------------------------------------- capa live
@@ -1285,11 +1355,18 @@ def main(argv=None):
         q0 = load_pending(args.pending)
         t_posted, t_failed, t_lost, qentries = _timeout_pass(
             q0, time.time(), lambda ms: post_batch(token, ms))
+        # N11: reevalúa el motivo al cargar la cola — las entradas que ya no
+        # necesitan la cola (avisos encolados antes de la regla, etc.) se
+        # postean tal cual sin esperar 6 h al timeout.
+        r_posted, r_failed, qentries = _reeval_pass(
+            qentries, lambda ms: post_batch(token, ms))
         if len(qentries) != len(q0):
             save_pending(args.pending, qentries)
         if t_posted or t_failed or t_lost:
             print(f"timeout: posteados={len(t_posted)} fallidos={len(t_failed)} "
                   f"perdidas={len(t_lost)}")
+        if r_posted or r_failed:
+            print(f"reeval: posteados={len(r_posted)} fallidos={len(r_failed)}")
         timeout_lost = len(t_lost)
     for acct in args.account or DEFAULT_ACCOUNTS:
         run(acct, args.folder, args, state, token, summary,
