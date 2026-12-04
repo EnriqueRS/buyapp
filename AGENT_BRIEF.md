@@ -212,8 +212,8 @@ Reglas de relleno:
   diga `skipped`. Nunca reenvíes el buzón completo.
 - **Leer marca como visto**: exportar un correo con himalaya lo pone en leído (también en
   `--dry-run`; no hay modo read-only). `scripts/mail_routine.py` restaura UNREAD después de
-  cada export; si ejecutas la rutina a mano con otro método, avisa en el informe de los
-  correos que queden marcados.
+  cada export y el resumen avisa los que no pudo devolver (`seen-sin-restaurar`); si ejecutas
+  la rutina a mano con otro método, avisa en el informe de los correos que queden marcados.
 
 ## 9. Prohibiciones absolutas
 

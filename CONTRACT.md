@@ -303,6 +303,10 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
   hace seguro el reproceso.
 - Tiendas nuevas sin `Authentication-Results` visibles se descartan (`no_auth`): la rutina no
   audita SPF/DKIM por su cuenta, confía en lo que el proveedor anota al recibir.
+- **Tope de cuerpo**: el parser lee como máximo los primeros **400 KB** del texto del correo
+  (cota anti-DoS, Security B1). Si el `order_ref` estuviera más allá del tope, el correo se
+  descarta por `no_order_ref`; aceptado por diseño — ningún correo de pedido real llega a ese
+  tamaño con datos útiles (lo que sigue es pie de newsletter).
 - Si un correo trae dos pedidos distintos, enviar **dos** mensajes, uno por `order_ref` (§6.6).
 - Si un correo trae un pedido cuya `store` no está en la lista conocida, usar el dominio real
   en minúsculas (`mediamarkt`, `pccomponentes`, …) en vez de `unknown`; `unknown` se reserva
