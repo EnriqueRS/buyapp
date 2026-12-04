@@ -18,6 +18,14 @@ TERMINAL_STATUSES = ("delivered", "cancelled", "returned")
 
 MAX_PAGE = 10000  # coto de paginación (Security N6): evita overflow de OFFSET
 
+# Máximo EXACTO representable en numeric(10,2): ±99999999.99. Fuera de ahí el
+# INSERT desborda y el mensaje saldría con "error interno" (QA3 2026-12-04).
+MONEY_MAX = Decimal("99999999.99")
+
+
+def _money_out(d: Decimal) -> Decimal | None:
+    return d if abs(d) <= MONEY_MAX else None
+
 
 def clamp_page(page) -> int:
     """page ∈ [1, MAX_PAGE]; basura o desbordes caen a los extremos."""
@@ -123,6 +131,8 @@ def parse_money(value: Any) -> Decimal | None:
       o grupos de miles mal formados → None (ambiguo, no se adivina)
     - NaN/±Infinity (literales que json.loads acepta) → None (Security N7):
       NUMERIC NaN reventaba luego el encoder JSON de las listas (500 permanente)
+    - |valor| > 99999999.99 (máximo de numeric(10,2)) → None (QA3): el INSERT
+      desbordaba y el mensaje salía con "error interno"
     """
     if value is None or isinstance(value, bool):
         return None
@@ -130,7 +140,7 @@ def parse_money(value: Any) -> Decimal | None:
         if not math.isfinite(value):
             return None
         try:
-            return Decimal(str(value)).quantize(Decimal("0.01"))
+            return _money_out(Decimal(str(value)).quantize(Decimal("0.01")))
         except (InvalidOperation, ValueError):
             return None
     s = str(value).strip().replace("\u00a0", "").replace(" ", "")
@@ -173,7 +183,7 @@ def parse_money(value: Any) -> Decimal | None:
         if len(groups) > 2:
             s = "".join(groups)
     try:
-        return Decimal(s).quantize(Decimal("0.01"))
+        return _money_out(Decimal(s).quantize(Decimal("0.01")))
     except InvalidOperation:
         return None
 

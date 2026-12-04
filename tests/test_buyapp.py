@@ -418,6 +418,10 @@ def test_page_desbordante_sin_500(client, auth):
     assert j["orders"] == [] and j["page"] == 10000 and j["total"] >= 0
     r = client.get("/api/orders", params={"store": TEST_STORE, "page": -5})
     assert r.status_code == 200 and r.json()["page"] == 1
+    r = client.get("/api/orders", params={"store": TEST_STORE, "page": 0})
+    j = r.json()
+    assert r.status_code == 200 and j["page"] == 1 and "total" in j, \
+        "page=0 no debe caer al modo histórico (QA3)"
     h = client.get("/history", params={"page": "99999999999999999999"})
     assert h.status_code == 200 and "página" in h.text
     h2 = client.get("/history", params={"page": "abc"})
@@ -483,6 +487,34 @@ def test_importes_no_finitos_no_rompen_nada(client, auth):
             f"AND {bad % ('unit_price', 'unit_price', 'unit_price')}"
         ).fetchone()["c"]
     assert n == 0 and m == 0
+
+
+def test_importes_fuera_de_rango_son_ausentes(client, auth):
+    """QA3: numeric(10,2) admite como máximo ±99999999.99; lo mayor, ausente."""
+    from decimal import Decimal as D
+
+    from app.services import parse_money
+    assert parse_money("99999999.99") == D("99999999.99")  # máximo exacto, entra
+    assert parse_money("100000000") is None
+    assert parse_money(999999999.99) is None
+    assert parse_money(1e308) is None and parse_money(-1e308) is None
+    assert parse_money("-99999999.99") == D("-99999999.99")
+    assert parse_money("-100000000.00") is None
+    assert parse_money(59.9) == D("59.90")  # normales intactos
+
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("qa3a", "final-qa3-ovf", status="confirmed", total=999999999.99,
+            items=[{"name": "grande", "quantity": 1, "unit_price": 1e308},
+                   {"name": "tope", "quantity": 1, "unit_price": 99999999.99}])
+    ]}).json()["results"][0]
+    assert r["action"] == "created"  # procesado, no rejected con "error interno"
+    o = client.get(f"/api/orders/{r['order_id']}").json()
+    assert o["total"] is None, "desbordante → campo ausente"
+    prices = {it["name"]: it["unit_price"] for it in o["items"]}
+    assert prices["grande"] is None
+    assert D(str(prices["tope"])) == D("99999999.99")
+    for path in ("/api/orders", "/api/stats", "/history", "/stats"):
+        assert client.get(path).status_code == 200, path
 
 
 def test_sin_received_at_rejectado_sin_tocar_nada(client, auth):

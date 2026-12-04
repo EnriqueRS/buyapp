@@ -124,7 +124,8 @@ Reglas de relleno:
   que la app rechace el mensaje entero.
 - Importes: coma decimal a punto, quita `€`/`$` y separadores de miles. Si el importe es
   ambiguo (`1,234`), **no lo mandes**. Nunca mandes `NaN` ni `Infinity`; si el correo los trae,
-  omite el importe.
+  omite el importe. Tope `±99999999.99`: importes no representables la app los omite igual —
+  no los mandes (un pedido real jamás lo necesita).
 
 ## 4. Cómo extraer el pedido y el estado
 

@@ -36,6 +36,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- QA3 (menores): `page=0` en `/api/orders` ya no cae al modo histórico — se acota
+  a 1 igual que los negativos. Importes no representables en `numeric(10,2)`
+  (`|x| > 99999999.99`, p. ej. `999999999.99` o `1e308`) se tratan como ausentes
+  en `parse_money` (total y unit_price) en vez de reventar el INSERT con
+  "error interno"; documentado en CONTRACT §3 y AGENT_BRIEF.
 - Importes no finitos (Security N7): `total`/`unit_price` con `NaN` o
   `±Infinity` (literales JSON) se descartan como ausentes en lugar de
   guardarse; un NUMERIC NaN en BD rompía el encoder JSON de `/api/orders`

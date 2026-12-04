@@ -148,7 +148,7 @@ def api_orders(status: str | None = None, store: str | None = None,
                page: int | None = None):
     """Sin from/to/page: comportamiento histórico (lista hasta 300, sin total).
     Con cualquiera de ellos: modo paginado (placed_at DESC, 50/página) y total."""
-    page = svc.clamp_page(page) if page else None
+    page = svc.clamp_page(page) if page is not None else None
     df, dt_ = svc.parse_date(date_from), svc.parse_date(date_to)
     with db.pool.connection() as conn:
         rows, total = svc.query_orders(conn, status=status, store=store, q=q,
