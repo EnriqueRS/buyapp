@@ -69,7 +69,7 @@ curl -s -X POST localhost:8510/api/ingest \
   `Sec-Fetch-Site: cross-site` o `Origin` distinto del host cuando no hay esa cabecera
   (curl/rutina sin Origin siguen funcionando).
 - **Tamaño:** cuerpo máximo 1 MB (413, sin leer entero) y cotas por campo — excederse
-  **rechaza** el mensaje (ingest) o da 400 (PATCH): title≤200, subject≤300, name≤500,
+  **rechaza** el mensaje (ingest) o da 400 (PATCH): title≤200, subject≤300, sender≤320, name≤500,
   store≤50, external_ref≤100, tracking_number≤100, URLs≤2048, notes/note≤2000.
 - **Token:** comparación con `hmac.compare_digest`.
 - **Contenedor:** usuario no-root (uid 1000), `cap_drop: ALL`, `no-new-privileges`,

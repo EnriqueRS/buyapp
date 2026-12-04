@@ -517,6 +517,71 @@ def test_importes_fuera_de_rango_son_ausentes(client, auth):
         assert client.get(path).status_code == 200, path
 
 
+def test_trazabilidad_correo_en_detalle(client, auth):
+    """Correo de origen: sender guardado, escapado y en details CERRADO."""
+    from conftest import MID_PREFIX
+    oid = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("tr1", "X-TRACE", status="confirmed",
+            subject="Tu pedido <img onerror=alert(1)> en Amazon",
+            sender="Amazon <envios@amazon.es>", total=25.5,
+            items=[{"name": "cable", "quantity": 1, "unit_price": 25.5}])
+    ]}).json()["results"][0]["order_id"]
+
+    # (a) persistido y visible en el JSON y en el HTML
+    o = client.get(f"/api/orders/{oid}").json()
+    assert len(o["messages"]) == 1
+    m0 = o["messages"][0]
+    assert m0["sender"] == "Amazon <envios@amazon.es>"
+    assert m0["message_id"] == MID_PREFIX + "tr1" and m0["store"] == TEST_STORE
+    assert m0["processed_at"], "processed_at sale para la UI"
+
+    html = client.get(f"/orders/{oid}").text
+    assert "Correo de origen (1)" in html
+    assert "envios@amazon.es" in html
+    # (d) cerrado por defecto
+    assert '<details class="origin">' in html
+    assert '<details class="origin" open' not in html and " open>" not in html
+
+    # (b) escapado Jinja, nunca |safe
+    assert "<script>alert(1)" not in html
+    assert "<img onerror" not in html
+    assert "&lt;envios@amazon.es&gt;" in html          # el < > del remitente
+    assert "&lt;img onerror=alert(1)&gt;" in html      # el del asunto
+
+    # sender vacío → NULL (no se pinta cadena vacía)
+    oid2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("tr2", "X-TRACE2", status="confirmed", sender="   ")
+    ]}).json()["results"][0]["order_id"]
+    m2 = client.get(f"/api/orders/{oid2}").json()["messages"][0]
+    assert m2["sender"] is None
+
+    # idempotencia intacta: reenviar tr1 sigue skipped
+    r3 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("tr1", "X-TRACE", status="shipped")]}).json()["results"][0]
+    assert r3["action"] == "skipped"
+
+    # sender >320 → rechazado (cota)
+    r4 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("tr4", "X-TRACE4", sender="x" * 321)
+    ]}).json()["results"][0]
+    assert r4["action"] == "rejected" and "sender" in r4["reason"]
+
+
+def test_pedido_sin_mensajes_no_rompe(client, auth):
+    """(c) orden sin processed_messages vinculados: detalle OK, sin details."""
+    from app import db
+    with db.pool.connection() as conn:
+        oid = conn.execute(
+            "INSERT INTO orders (store, external_ref, status) "
+            "VALUES (%s, %s, 'confirmed') RETURNING id",
+            (TEST_STORE, "X-NOMSG")).fetchone()["id"]
+        conn.commit()
+    r = client.get(f"/orders/{oid}")
+    assert r.status_code == 200
+    assert "Correo de origen" not in r.text
+    assert client.get(f"/api/orders/{oid}").json()["messages"] == []
+
+
 def test_sin_received_at_rejectado_sin_tocar_nada(client, auth):
     r = client.post("/api/ingest", headers=auth, json={"messages": [
         msg("nr1", "X-NORECV", status="delivered",

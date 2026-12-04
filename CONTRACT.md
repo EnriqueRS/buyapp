@@ -36,7 +36,8 @@ aportar **uno o varios** artículos.
 | `store` | string ≤50 | **sí** | Minúsculas, sin espacios: `amazon`, `aliexpress`, `shein`, `temu`, `ebay`, `aliexpress_es`… El nombre visible va en la UI; aquí solo el id. |
 | `order_ref` | string ≤100 | **sí** | Número de pedido tal como lo da la tienda. Sin prefijos inventados. |
 | `status` | string | no | Solo uno de: `confirmed`, `preparing`, `shipped`, `out_for_delivery`, `delivered`, `cancelled`, `returned`. Si hay duda, **omitir** (ver §6). |
-| `subject` | string ≤300 | no | Asunto tal cual; solo para depurar/rechazos. No se muestra en la UI. |
+| `subject` | string ≤300 | no | Asunto tal cual; se muestra (junto a `sender`) en el desplegable "Correo de origen" del detalle. No interviene en validación. |
+| `sender` | string ≤320 | no | Remitente del correo tal cual (`Amazon <envios@amazon.es>`). **Solo visualización**: no valida ni autoriza nada; se corta a NULL si viene vacío. Visible en el desplegable "Correo de origen" del detalle del pedido. |
 | `received_at` | ISO 8601 | **sí** | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§7). Sin ella la app rechaza el mensaje: un `status` sin fecha podría retroceder un pedido. |
 | `placed_at` | ISO 8601 | no | Fecha del pedido. |
 | `eta_date` | `YYYY-MM-DD` | no | Entrega estimada. |
@@ -263,7 +264,8 @@ sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.
 
 ## 11. Lo que la rutina NO puede prometer
 
-- `subject` no se muestra en ningún sitio (solo se guarda en `processed_messages` para depurar).
+- `subject` y `sender` solo se muestran en el desplegable cerrado "Correo de origen" del
+  detalle del pedido (datos escapados; nada de ellos participa en reglas).
 - Si un correo trae dos pedidos distintos, enviar **dos** mensajes, uno por `order_ref` (§6.6).
 - Si un correo trae un pedido cuya `store` no está en la lista conocida, usar el dominio real
   en minúsculas (`mediamarkt`, `pccomponentes`, …) en vez de `unknown`; `unknown` se reserva

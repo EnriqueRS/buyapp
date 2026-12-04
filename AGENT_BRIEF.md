@@ -102,6 +102,7 @@ Rellena cada mensaje con estos campos:
 | `order_ref` | **sí** | número de pedido de la tienda, tal cual |
 | `status` | no | solo los estados de §6; si dudas, omítelo |
 | `subject` | no | asunto tal cual, ≤300 |
+| `sender` | no | remitente tal cual (`Nombre <mail@dom>`), ≤320; la app solo lo muestra |
 | `received_at` | **sí** | fecha del correo en ISO 8601 con zona; **nunca** la de ejecución |
 | `placed_at` | no | fecha del pedido, ISO 8601 |
 | `eta_date` | no | `YYYY-MM-DD` |

@@ -49,9 +49,11 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     order_id     bigint REFERENCES orders(id) ON DELETE SET NULL,
     store        text,
     subject      text,
+    sender       text,           -- remitente tal cual (solo visualización)
     received_at  timestamptz,
     processed_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE processed_messages ADD COLUMN IF NOT EXISTS sender text;
 
 -- Índices para filtros del dashboard y orden
 CREATE INDEX IF NOT EXISTS orders_status_idx    ON orders (status);

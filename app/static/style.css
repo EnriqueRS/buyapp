@@ -214,3 +214,23 @@ table.histo { width: 100%; border-collapse: collapse; background: var(--panel);
                       text-transform: uppercase; letter-spacing: .05em; }
   .histo .num, .histo td.num { text-align: right; }
 }
+
+/* Correo de origen (trazabilidad) — details cerrado por defecto */
+details.origin { margin: 1rem 0; border: 1px solid var(--line);
+  border-radius: 12px; background: rgba(255,255,255,.015); }
+details.origin > summary { cursor: pointer; padding: .6rem .9rem; font-weight: 600;
+  color: var(--muted); list-style: none; }
+details.origin > summary::-webkit-details-marker { display: none; }
+details.origin > summary::before { content: '▸ '; color: var(--muted); }
+details.origin[open] > summary::before { content: '▾ '; }
+details.origin[open] > summary { border-bottom: 1px solid var(--line); }
+table.msgs { width: 100%; border-collapse: collapse; font-size: .82rem; }
+table.msgs th { text-align: left; color: var(--muted); font-weight: 500;
+  padding: .4rem .8rem; border-bottom: 1px solid var(--line); }
+table.msgs td { padding: .4rem .8rem; border-bottom: 1px solid rgba(255,255,255,.04);
+  vertical-align: top; }
+table.msgs tr:last-child td { border-bottom: none; }
+table.msgs td.subj { max-width: 34ch; overflow-wrap: anywhere; }
+table.msgs td.mid { font-family: ui-monospace, 'Cascadia Mono', Menlo, monospace;
+  color: var(--muted); max-width: 22ch; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }

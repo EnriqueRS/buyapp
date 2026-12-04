@@ -41,6 +41,26 @@
   </table>
   {% else %}<p class="empty">Sin artículos registrados en este pedido.</p>{% endif %}
 
+  {% if o.messages %}
+  <details class="origin">
+    <summary>Correo de origen ({{ o.messages | length }})</summary>
+    <table class="msgs">
+      <thead><tr><th>Asunto</th><th>Remitente</th><th>Fecha correo</th><th>Procesado</th><th>Message&nbsp;ID</th></tr></thead>
+      <tbody>
+      {% for m in o.messages %}
+        <tr>
+          <td class="subj">{{ m.subject or '—' }}</td>
+          <td>{{ m.sender or '—' }}</td>
+          <td>{{ m.received_at | madrid_dt }}</td>
+          <td>{{ m.processed_at | madrid_dt }}</td>
+          <td class="mid" title="{{ m.message_id }}">{{ m.message_id }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+
   <div class="cols">
     <section>
       <h2>Historial</h2>

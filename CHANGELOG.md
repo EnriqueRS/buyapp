@@ -5,6 +5,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
+  (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
+  con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en
+  `<details>` cerrado por defecto con asunto, remitente, fecha del correo,
+  procesado y message_id. `subject` pasa a mostrarse ahí.
 - `AGENT_BRIEF.md`: brief en imperativo y autocontenido para el agente que ejecuta la
   rutina de correo (mismo alcance que `CONTRACT.md`, en órdenes y checklist).
 - Implementación inicial de buyapp: API FastAPI (`/api/ingest` idempotente,

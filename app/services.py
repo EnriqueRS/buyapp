@@ -64,6 +64,7 @@ LIMITS = {
     "store": 50, "external_ref": 100, "subject": 300, "title": 200,
     "carrier": 100, "tracking_number": 100, "tracking_url": 2048,
     "notes": 2000, "note": 2000, "item_name": 500, "image_url": 2048,
+    "sender": 320,
 }
 
 
@@ -267,6 +268,9 @@ def process_message(conn, msg: dict) -> dict:
     store = str(msg.get("store") or "").strip().lower() or None
     ref = str(msg.get("order_ref") or "").strip() or None
     subject = str(msg["subject"]).strip() if msg.get("subject") else None
+    # remitente: solo dato visual, no participa en validación ni autorización;
+    # vacío tras el trim → NULL
+    sender = (str(msg["sender"]).strip() or None) if msg.get("sender") else None
     received_at = parse_dt(msg.get("received_at"))
 
     if mid:
@@ -294,7 +298,7 @@ def process_message(conn, msg: dict) -> dict:
     # cotas de longitud (audit M2): el primer campo largo rechaza el mensaje
     raw_items = msg.get("items") if isinstance(msg.get("items"), list) else []
     over = first_over_limit(
-        store=store, external_ref=ref, subject=subject,
+        store=store, external_ref=ref, subject=subject, sender=sender,
         title=str(msg["title"]) if msg.get("title") is not None else None,
         carrier=str(msg["carrier"]) if msg.get("carrier") is not None else None,
         tracking_number=(str(msg["tracking_number"]) if msg.get("tracking_number") is not None else None),
@@ -421,9 +425,10 @@ def process_message(conn, msg: dict) -> dict:
 
     if mid:
         conn.execute(
-            "INSERT INTO processed_messages (message_id, order_id, store, subject, received_at) "
-            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (message_id) DO NOTHING",
-            (mid, oid, store, subject, received_at),
+            "INSERT INTO processed_messages (message_id, order_id, store, subject, "
+            "sender, received_at) VALUES (%s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (message_id) DO NOTHING",
+            (mid, oid, store, subject, sender, received_at),
         )
     return _result(mid, oid, action)
 
@@ -628,6 +633,10 @@ def get_order_full(conn, oid: int) -> dict | None:
     order["events"] = [dict(r) for r in conn.execute(
         "SELECT * FROM order_events WHERE order_id = %s ORDER BY occurred_at DESC, id DESC",
         (oid,))]
+    order["messages"] = [dict(r) for r in conn.execute(
+        "SELECT sender, subject, received_at, processed_at, message_id, store "
+        "FROM processed_messages WHERE order_id = %s "
+        "ORDER BY processed_at DESC, message_id", (oid,))]
     return order
 
 
