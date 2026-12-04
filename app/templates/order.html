@@ -7,7 +7,7 @@
   <header class="dhead">
     <div>
       <h1>{{ o.store | capitalize }} <span class="ref big">{{ o.external_ref }}</span></h1>
-      <p class="dtitle">{{ o.title or (o.items | length ~ ' artículo' ~ ('s' if o.items | length != 1 else '')) }}</p>
+      <p class="dtitle">{{ o.title or (o['items'] | length ~ ' artículo' ~ ('s' if o['items'] | length != 1 else '')) }}</p>
     </div>
     <div class="dtotal">
       <span class="badge st-{{ o.status }}">{{ STATUS_LABELS[o.status] }}</span>
@@ -29,11 +29,11 @@
   {% if o.notes %}<p class="notes">📝 {{ o.notes }}</p>{% endif %}
 
   <h2>Artículos</h2>
-  {% if o.items %}
+  {% if o['items'] %}
   <table class="items">
     <thead><tr><th>Cant.</th><th>Artículo</th><th class="num">Precio ud.</th></tr></thead>
     <tbody>
-    {% for it in o.items %}
+    {% for it in o['items'] %}
       <tr><td>{{ it.quantity }}</td><td>{{ it.name }}</td>
           <td class="num">{{ it.unit_price | money(o.currency) }}</td></tr>
     {% endfor %}
