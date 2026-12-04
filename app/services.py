@@ -25,6 +25,35 @@ STATUS_LABELS = {
 _MUTABLE = ("status", "currency", "total", "placed_at", "eta_date",
             "carrier", "tracking_number", "tracking_url", "title")
 
+# Cotas de longitud (auditoría M2): excederse rechaza el mensaje / da 400
+LIMITS = {
+    "store": 50, "external_ref": 100, "subject": 300, "title": 200,
+    "carrier": 100, "tracking_number": 100, "tracking_url": 2048,
+    "notes": 2000, "note": 2000, "item_name": 500, "image_url": 2048,
+}
+
+
+def _too_long(name: str, value) -> bool:
+    return isinstance(value, str) and len(value) > LIMITS[name]
+
+
+def first_over_limit(**fields) -> str | None:
+    """Nombre del primer campo que excede su cota, o None."""
+    for name, value in fields.items():
+        if name in LIMITS and _too_long(name, value):
+            return name
+    return None
+
+
+def parse_url(value) -> str | None:
+    """Solo http/https (case-insensitive); cualquier otro esquema → None (audit A1)."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s[:7].lower() == "http://" or s[:8].lower() == "https://":
+        return s
+    return None
+
 
 def parse_dt(value: Any) -> dt.datetime | None:
     """ISO 8601 → datetime aware; None si no parsea."""
@@ -93,7 +122,7 @@ def norm_items(raw: Any) -> list[dict] | None:
             "name": name,
             "quantity": qty if qty >= 1 else 1,
             "unit_price": parse_money(it.get("unit_price")),
-            "image_url": (str(it["image_url"]).strip() if it.get("image_url") else None),
+            "image_url": parse_url(it.get("image_url")),
         })
     return items or None
 
@@ -166,6 +195,28 @@ def process_message(conn, msg: dict) -> dict:
     if status is not None and status not in CANONICAL_STATUSES:
         return _result(mid, None, "rejected", f"estado no válido: {status}")
 
+    # cotas de longitud (audit M2): el primer campo largo rechaza el mensaje
+    raw_items = msg.get("items") if isinstance(msg.get("items"), list) else []
+    over = first_over_limit(
+        store=store, external_ref=ref, subject=subject,
+        title=str(msg["title"]) if msg.get("title") is not None else None,
+        carrier=str(msg["carrier"]) if msg.get("carrier") is not None else None,
+        tracking_number=(str(msg["tracking_number"]) if msg.get("tracking_number") is not None else None),
+        tracking_url=(str(msg["tracking_url"]) if msg.get("tracking_url") is not None else None),
+    )
+    if over is None:
+        for it in raw_items:
+            if isinstance(it, dict):
+                over = first_over_limit(
+                    item_name=str(it["name"]) if it.get("name") is not None else None,
+                    image_url=str(it["image_url"]) if it.get("image_url") is not None else None,
+                )
+                if over:
+                    break
+    if over:
+        return _result(mid, None, "rejected",
+                       f"campo demasiado largo: {over} (máx {LIMITS[over]})")
+
     new_vals: dict[str, Any] = {
         "status": status,
         "currency": parse_currency(msg.get("currency")),
@@ -174,7 +225,7 @@ def process_message(conn, msg: dict) -> dict:
         "eta_date": parse_date(msg.get("eta_date")),
         "carrier": (str(msg["carrier"]).strip() or None) if msg.get("carrier") else None,
         "tracking_number": (str(msg["tracking_number"]).strip() or None) if msg.get("tracking_number") else None,
-        "tracking_url": (str(msg["tracking_url"]).strip() or None) if msg.get("tracking_url") else None,
+        "tracking_url": parse_url(msg.get("tracking_url")),
         "title": (str(msg["title"]).strip() or None) if msg.get("title") else None,
     }
     items = norm_items(msg.get("items"))
@@ -319,6 +370,9 @@ def update_order(conn, oid: int, body: dict, source: str = "manual") -> dict | N
     if not cur:
         return None
     allowed = ("status", "eta_date", "notes", "tracking_number", "tracking_url", "carrier")
+    over = first_over_limit(**{k: body.get(k) for k in (*allowed, "note")})
+    if over:
+        raise ValueError(f"campo demasiado largo: {over} (máx {LIMITS[over]})")
     sets, vals = [], {}
     status_changed = False
     new_status = None
@@ -336,6 +390,10 @@ def update_order(conn, oid: int, body: dict, source: str = "manual") -> dict | N
             new_status = v
         elif col == "eta_date":
             v = parse_date(v)
+            if v is None:
+                continue
+        elif col == "tracking_url":
+            v = parse_url(v)  # esquemas no-http se ignoran (audit A1)
             if v is None:
                 continue
         else:

@@ -21,7 +21,7 @@
       {% if is_late(o) %}<span class="late">⚠ retrasado</span>{% endif %}</dd></div>
     <div><dt>Transportista</dt><dd>{{ o.carrier or '—' }}</dd></div>
     <div><dt>Seguimiento</dt><dd>
-      {% if o.tracking_url %}<a href="{{ o.tracking_url }}" rel="noopener" target="_blank">{{ o.tracking_number or 'abrir' }} ↗</a>
+      {% if o.tracking_url %}<a href="{{ o.tracking_url }}" rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank">{{ o.tracking_number or 'abrir' }} ↗</a>
       {% elif o.tracking_number %}{{ o.tracking_number }}
       {% else %}—{% endif %}</dd></div>
   </dl>

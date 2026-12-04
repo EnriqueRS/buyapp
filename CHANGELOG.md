@@ -9,3 +9,16 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   `/api/orders`, `/health`), dashboard Jinja2 en español con tema oscuro,
   esquema SQL idempotente aplicado al arrancar, Dockerfile + compose con
   healthcheck, seed de datos demo y tests pytest de los casos del SPEC.
+- Tests de seguridad (XSS por esquema de URL, anti-CSRF por Origin,
+  límite de cuerpo y de longitud de campos, `openapi.json` oculto).
+
+### Security
+- A1: `tracking_url`/`image_url` aceptan solo esquemas `http(s)`; enlace de
+  seguimiento con `rel="noopener noreferrer"` y `referrerpolicy="no-referrer"`.
+- A2: middleware anti-CSRF (403 en mutaciones cross-site por
+  `Sec-Fetch-Site`/`Origin`).
+- M2: cuerpo ≤1 MB (413 sin lectura completa) + cotas por campo.
+- M3: comparación de token en tiempo constante (`hmac.compare_digest`).
+- M4: contenedor no-root, `cap_drop ALL`, `no-new-privileges`, rootfs
+  `read_only` + tmpfs, límites de memoria y PIDs.
+- L1/L2: `openapi_url=None`; errores internos del ingest no revelan tipos.

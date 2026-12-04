@@ -45,6 +45,23 @@ curl -s -X POST localhost:8510/api/ingest \
 - `PATCH /api/orders/{id}` (bearer) — body: `{"status"?, "eta_date"?, "notes"?, "tracking_number"?, "tracking_url"?, "carrier"?, "note"?}` (`note` alimenta el evento manual)
 - `POST /orders/{id}/status` — formulario del detalle; reutiliza la lógica del PATCH en el servidor sin exponer el token en la página.
 
+## Seguridad (auditoría 2026-12-04)
+
+- **URLs:** `tracking_url` e `image_url` solo se guardan si empiezan por `http(s)://`
+  (case-insensitive); otro esquema (p. ej. `javascript:`) se ignora (no sobrescribe).
+- **Anti-CSRF:** middleware rechaza 403 los métodos mutantes con
+  `Sec-Fetch-Site: cross-site` o `Origin` distinto del host cuando no hay esa cabecera
+  (curl/rutina sin Origin siguen funcionando).
+- **Tamaño:** cuerpo máximo 1 MB (413, sin leer entero) y cotas por campo — excederse
+  **rechaza** el mensaje (ingest) o da 400 (PATCH): title≤200, subject≤300, name≤500,
+  store≤50, external_ref≤100, tracking_number≤100, URLs≤2048, notes/note≤2000.
+- **Token:** comparación con `hmac.compare_digest`.
+- **Contenedor:** usuario no-root (uid 1000), `cap_drop: ALL`, `no-new-privileges`,
+  rootfs `read_only` + tmpfs `/tmp`, `mem_limit` y `pids_limit: 128`.
+- Sin `/docs`, `/redoc` ni `/openapi.json`; los errores internos del ingest salen como
+  `"error interno"` genérico y se registran en el log del contenedor.
+- Consciente del SPEC: `GET` sin auth en red local (M1 de la auditoría no aplicable).
+
 ## Tests
 
 Usan la **base real** de `buyapp` (el SPEC lo permite) con una tienda desechable

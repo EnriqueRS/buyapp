@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -13,9 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from . import db, services as svc
+from .security import BodyLimit, OriginGuard
 
 MADRID = ZoneInfo("Europe/Madrid")
 MAX_BATCH = 500
+MAX_BODY = 1_048_576  # 1 MB (audit M2)
+log = logging.getLogger("buyapp")
 
 
 @asynccontextmanager
@@ -26,7 +31,10 @@ async def lifespan(app: FastAPI):
     db.close_pool()
 
 
-app = FastAPI(title="buyapp", lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="buyapp", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)  # audit L1
+app.add_middleware(BodyLimit, max_body=MAX_BODY)
+app.add_middleware(OriginGuard)
 BASE = os.path.dirname(os.path.abspath(__file__))
 app.mount("/static", StaticFiles(directory=os.path.join(BASE, "static")), name="static")
 templates = Jinja2Templates(directory=os.path.join(BASE, "templates"))
@@ -75,7 +83,8 @@ templates.env.globals["is_late"] = _is_late
 def require_token(request: Request) -> None:
     expected = os.environ.get("INGEST_TOKEN", "")
     header = request.headers.get("Authorization", "")
-    if not expected or header != f"Bearer {expected}":
+    if not expected or not hmac.compare_digest(  # audit M3: tiempo constante
+            header.encode("utf-8"), f"Bearer {expected}".encode("utf-8")):
         raise HTTPException(status_code=401, detail="token de ingest no válido")
 
 
@@ -106,8 +115,9 @@ def ingest(request: Request, payload: dict):
             with db.pool.connection() as conn:
                 r = svc.process_message(conn, msg)
                 conn.commit()
-        except Exception as exc:  # error por mensaje no rompe el lote
-            r = svc._result(mid, None, "rejected", f"error interno: {type(exc).__name__}")
+        except Exception:  # error por mensaje no rompe el lote
+            log.exception("ingest: fallo procesando mensaje %s", mid)
+            r = svc._result(mid, None, "rejected", "error interno")  # audit L2
         results.append(r)
     return {"results": results}
 
@@ -179,8 +189,12 @@ def order_status_form(oid: int, status: str = Form(...), note: str = Form("")):
     if status not in svc.CANONICAL_STATUSES:
         raise HTTPException(status_code=400, detail="estado no válido")
     with db.pool.connection() as conn:
-        order = svc.update_order(conn, oid, {"status": status, "note": note or None},
-                                 source="manual")
+        try:
+            order = svc.update_order(conn, oid, {"status": status, "note": note or None},
+                                     source="manual")
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc))
         if not order:
             conn.rollback()
             raise HTTPException(status_code=404, detail="pedido no encontrado")

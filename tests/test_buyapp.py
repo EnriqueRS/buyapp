@@ -109,3 +109,98 @@ def test_orden_de_listado(client, auth):
            ("X-ETA-HOY", "X-ETA-LUEGO", "X-SIN-ETA", "X-ENTREGADO")}
     assert pos["X-ETA-HOY"] < pos["X-ETA-LUEGO"] < pos["X-SIN-ETA"] < pos["X-ENTREGADO"], (
         "activos por eta asc (sin eta al final) y terminados detrás")
+
+
+# ---- endurecimiento (auditoría 2026-12-04) ----
+
+def test_xss_tracking_url_e_image_url_esquema(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("x1", "X-XSS", status="shipped", tracking_url="javascript:alert(1)",
+            items=[{"name": "Goma", "quantity": 1, "image_url": "javascript:x"}]),
+    ]}).json()["results"][0]
+    assert r["action"] == "created"
+    oid = r["order_id"]
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["tracking_url"] is None, "esquema javascript no debe guardarse"
+    assert o["items"][0]["image_url"] is None
+    html = client.get(f"/orders/{oid}").text
+    assert "javascript:" not in html, "el HTML de la página no debe contener el payload"
+
+    # https válido (incluso en mayúsculas) sí se guarda
+    client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("x2", "X-XSS", tracking_url="HTTPS://track.example/t/1")]})
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["tracking_url"] == "HTTPS://track.example/t/1"
+    # PATCH con esquema inválido: se ignora, conserva el valor previo
+    p = client.patch(f"/api/orders/{oid}", headers=auth,
+                     json={"tracking_url": "javascript:alert(2)"})
+    assert p.status_code == 200
+    assert p.json()["tracking_url"] == "HTTPS://track.example/t/1"
+
+
+def test_csrf_origin_cross_site(client, auth):
+    oid = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("c1", "X-CSRF", status="confirmed")]}).json()["results"][0]["order_id"]
+
+    q = client.post(f"/orders/{oid}/status",
+                    data={"status": "delivered", "note": "x"},
+                    headers={"Origin": "https://evil.example"})
+    assert q.status_code == 403
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "confirmed", \
+        "un Origin cross-site no debe mutar el pedido"
+
+    q2 = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                     headers={"Sec-Fetch-Site": "cross-site"})
+    assert q2.status_code == 403
+
+    q3 = client.post(f"/orders/{oid}/status", data={"status": "delivered"},
+                     headers={"Origin": "http://testserver"}, follow_redirects=False)
+    assert q3.status_code == 303  # mismo origen permitido
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "delivered"
+
+
+def test_body_limit_content_length(client, auth):
+    big = {"messages": [msg("bl", "X-BIG", title="a" * 2_000_000)]}
+    assert client.post("/api/ingest", json=big, headers=auth).status_code == 413
+
+
+def test_body_limit_middleware_sin_content_length():
+    """Corte del stream (chunked sin Content-Length): 413 sin leer el cuerpo entero."""
+    import asyncio
+
+    from app.security import BodyLimit
+
+    async def sink(scope, receive, send):
+        while True:
+            m = await receive()
+            if m["type"] != "http.request" or not m.get("more_body"):
+                break
+
+    mw = BodyLimit(sink, max_body=16)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"x" * 32, "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    scope = {"type": "http", "method": "POST", "headers": [], "path": "/x",
+             "query_string": b"", "root_path": ""}
+    asyncio.run(mw(scope, receive, send))
+    assert any(m.get("status") == 413 for m in sent if m["type"] == "http.response.start")
+
+
+def test_campos_largos(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("L1", "X-LONG", title="a" * 201)]}).json()["results"][0]
+    assert r["action"] == "rejected" and "title" in r["reason"]
+
+    oid = r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("L2", "X-LONG2", status="confirmed")]}).json()["results"][0]["order_id"]
+    p = client.patch(f"/api/orders/{oid}", headers=auth, json={"notes": "b" * 2001})
+    assert p.status_code == 400
+
+
+def test_openapi_oculto(client):
+    assert client.get("/openapi.json").status_code == 404
