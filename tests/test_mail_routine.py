@@ -835,6 +835,8 @@ def test_status_for_negaciones_en_pasado_no_son_entrega():
     assert mr.status_for("Pedido", "tu pedido no se ha entregado todavía") is None
     assert mr.status_for("Pedido", "sin entregar") is None
     assert mr.status_for("Pedido", "pendiente de entrega") is None
+    # N15: la errata 'no ha sid entregado' (sin la 'o' de 'sido') también se descuenta
+    assert mr.status_for("Pedido", "no ha sid entregado") is None
     # Los positivos siguen contando como entrega hecha
     assert mr.status_for("Pedido", "ha sido entregado") == "delivered"
     assert mr.status_for("Pedido", "entregado el 3") == "delivered"

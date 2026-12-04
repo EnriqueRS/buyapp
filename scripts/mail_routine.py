@@ -357,7 +357,7 @@ FUTURE_DELIVERY_RE = re.compile(
 # (ésta la usa también _is_notice) para no alterar el criterio de encolado.
 NEG_DELIVERY_RE = re.compile(
     r"\bno (?:se )?ha(?: sido)? entregad[oa]s?|"
-    r"\bno (?:fue|ha sid[oa]|est[ao]|qued[óo]) entregad[oa]s?|"
+    r"\bno (?:fue|ha sid(?:o|a)?|est[ao]|qued[óo]) entregad[oa]s?|"
     r"\bno entregad[oa]s?|"
     r"\bsin entregar(?:se)?|"
     r"\bpendiente de entrega", re.I)

@@ -69,6 +69,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- `NEG_DELIVERY_RE` (N15, Security, bajo): la errata 'no ha sid entregado'
+  (sin la 'o' de 'sido') no se descontaba y se leía como entrega hecha. La
+  alternativa pasa de `ha sid[oa]` a `ha sid(?:o|a)?`, así la errata se descuenta
+  igual. El resto de negaciones, `FUTURE_DELIVERY_RE`, `_is_notice` y el criterio
+  de encolado no cambian.
 - `parse_money` (N14, Security, bajo preexistente): un entero enorme (10^400)
   hacía que `math.isfinite` lanzara `OverflowError` al convertirlo a float y el
   mensaje reventaba en vez de descartarse. Ahora `parse_money` lo captura y
