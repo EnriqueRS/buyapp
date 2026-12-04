@@ -69,13 +69,25 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Extracción de referencia de pedido (N17b, extensión de N17, Security, medio):
+  el filtro de fechas rechazaba solo la barra; una fecha con guiones
+  (`12-05-2026`, `2026-05-12`, `1-2-2026`, `12-05-26`) seguía colándose como
+  referencia y creando pedidos fantasma. `SLASH_DATE_RE` pasa a `DATE_RE` con
+  forma `\d{1,4}[-/]\d{1,2}[-/]\d{1,4}`: rechaza barra y guiones (año de 4 o 2
+  dígitos, mes y día de 1-2). La ref de amazon `402-1234567-1234567` (3 grupos
+  de dígitos) no cae: su segmento central de 7 dígitos no encaja en `\d{1,2}` y
+  además amazon usa `REF_AMAZON` sin pasar por `clean_ref`. Las refs legítimas
+  (`ABC123/456`, `ABC/123/456`, numéricas, alfanuméricas) se conservan intactas.
+  Tests: `test_fecha_con_guiones_no_es_ref` y
+  `test_build_messages_fecha_con_guiones_no_crea_pedido`.
 - Extracción de referencia de pedido (N17, regresión de N16, Security, medio):
   al admitir `/` en `clean_ref` (N16), las fechas con barra (`12/05/2026`,
   `2026-05-12`, `1/2/2026`) pasaban el filtro y se convertían en referencia de
-  pedido, creando pedidos fantasma. Ahora `SLASH_DATE_RE` rechaza cualquier
-  fecha con barra en `clean_ref`. Las refs legítimas con barra (`ABC123/456`,
-  `ABC/123/456`) y las de otras tiendas (numéricas, alfanuméricas, con guiones)
-  se conservan intactas. Tests: `test_fecha_con_barra_no_es_ref` y
+  pedido, creando pedidos fantasma. Ahora el filtro de fechas (`DATE_RE`)
+  rechaza cualquier fecha con barra en `clean_ref`. Las refs legítimas con barra
+  (`ABC123/456`, `ABC/123/456`) y las de otras tiendas (numéricas,
+  alfanuméricas, con guiones) se conservan intactas. Tests:
+  `test_fecha_con_barra_no_es_ref` y
   `test_build_messages_fecha_con_barra_no_crea_pedido`.
 - Extracción de referencia de pedido (N16, Security, medio): una ref con barra
   (p.ej. `ABC123/456`) se truncaba en la `/` porque ni el patrón de captura

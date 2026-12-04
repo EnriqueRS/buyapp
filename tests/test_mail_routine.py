@@ -274,6 +274,43 @@ def test_build_messages_fecha_con_barra_no_crea_pedido():
         assert drop == "no_order_ref" and len(msgs) == 0, subj
 
 
+def test_fecha_con_guiones_no_es_ref():
+    # N17b: una fecha con guiones no es una ref de pedido. Mismo daño que la
+    # de barra (N17): un pedido fantasma creado desde una fecha.
+    fechas = ["12-05-2026", "2026-05-12", "1-2-2026", "01-02-2026",
+              "25-12-2026", "12-05-26", "2026-1-4"]
+    for f in fechas:
+        assert mr.clean_ref(f) == "", f
+    # find_refs sobre frases con fecha de guiones -> sin ref
+    for subj in ["Tu pedido 12-05-2026 enviado", "Confirmado pedido 25-12-2026",
+                 "pedido nº 14-07-2026"]:
+        refs, n = mr.find_refs("tienda-demo", subj, "")
+        assert refs == [] and n == 0, subj
+    # no regresión: las refs legítimas siguen pasando intactas
+    legit = ["402-1234567-1234567", "SHEIN2026120400789", "ABC123/456",
+             "ABC/123/456", "810293847566", "7654321", "WX99887766"]
+    for t in legit:
+        assert mr.clean_ref(t) == t, t
+    # amazon: 3 grupos de dígitos con guiones NO cae en el filtro de fecha
+    assert mr.DATE_RE.fullmatch("402-1234567-1234567") is None
+    refs, n = mr.find_refs("amazon", "Tu pedido 402-1234567-1234567 enviado", "")
+    assert refs == ["402-1234567-1234567"] and n == 1
+
+
+def test_build_messages_fecha_con_guiones_no_crea_pedido():
+    # integración (N17b): frases con fechas con guiones NO crean pedido; se
+    # descartan por no_order_ref en vez de crear una ref fantasma.
+    frases = ["Tu pedido 12-05-2026 enviado", "Confirmado pedido 25-12-2026",
+              "pedido nº 14-07-2026", "Pedido ref 01-02-2026"]
+    for i, subj in enumerate(frases):
+        body = f"Hola,\n{subj}.\n1 x Producto demo\nTotal: 30,14 EUR\n"
+        raw = mail(subj, "Tienda Demo <pedidos@tienda-demo.es>",
+                   f"<td-gfecha-{i}@tienda-demo.es>",
+                   "Thu, 27 Nov 2026 10:00:00 +0100", body=body)
+        msgs, drop = mr.build_messages(raw)
+        assert drop == "no_order_ref" and len(msgs) == 0, subj
+
+
 def test_norm_amount():
     assert mr.norm_amount("59,90") == 59.9
     assert mr.norm_amount("1.234,56") == 1234.56
