@@ -9,6 +9,9 @@ Nunca escribe en Postgres; el token se lee del entorno y no se imprime.
 Uso:
     python3 scripts/mail_routine.py --dry-run --account <cuenta> --limit 20
     MAIL_ACCOUNTS=c1,c2 INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300
+    python3 scripts/mail_routine.py --pending-list
+    python3 scripts/mail_routine.py --pending-apply propuesta.json
+    python3 scripts/mail_routine.py --pending-timeout
 """
 from __future__ import annotations
 
@@ -34,6 +37,16 @@ API = os.environ.get("BUYAPP_API", "http://127.0.0.1:8510/api/ingest")
 BATCH = 50
 TIMEOUT = 30
 STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
+# --- cola de espera LLM (differ): tienda+ref extraídas pero falta importe o
+# artículos → el correo NO se postea todavía; Doveworker propone esos campos
+# y --pending-apply valida y postea. Sin LLM no se pierde nada: a las 6 h
+# --pending-timeout postea tal cual. TTL duro 24 h, máx 50 entradas.
+PENDING_DEFAULT = Path.home() / ".local/state/buyapp/pending.json"
+PENDING_TTL = 24 * 3600
+PENDING_MAX = 50
+PENDING_LLM_TIMEOUT = 6 * 3600
+PENDING_MAX_TRIES = 3
+PENDING_TEXT_MAX = 20_000
 # Cuentas de himalaya: fuera del repo (los nombres reales van en MAIL_ACCOUNTS,
 # p. ej. en /docker/buyapp/.env que está en .gitignore). El default genérico no
 # revela nada: Security 2026-12-04 pidió no filtrar el apellido del usuario.
@@ -711,6 +724,186 @@ def message_id_for(raw_mid: str) -> str:
     return hashlib.sha256(mid.encode()).hexdigest() if len(mid) > 100 else mid
 
 
+# ------------------------------------------------------- cola de espera LLM
+
+def defer_reason(msg):
+    """Por qué un mensaje espera en la cola en vez de postearse: al parser
+    determinista se le escapó el importe o los artículos (tienda y ref ya
+    salieron). None si el mensaje está completo."""
+    if msg.get("total") is None:
+        return "falta_importe"
+    if not msg.get("items"):
+        return "falta_articulos"
+    return None
+
+
+def _parse_iso(s):
+    try:
+        return datetime.fromisoformat(str(s))
+    except Exception:
+        return None
+
+
+def _prune(entries, now):
+    """Descarta corruptas y caducadas (más de PENDING_TTL); deja como máximo
+    PENDING_MAX, las más recientes."""
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("message_id"):
+            continue
+        q = _parse_iso(e.get("queued_at"))
+        if q is None or now - q.timestamp() > PENDING_TTL:
+            continue
+        out.append(e)
+    out.sort(key=lambda e: str(e.get("queued_at") or ""))
+    return out[-PENDING_MAX:]
+
+
+def load_pending(path, now=None):
+    """Cola actual (TTL y tope aplicados). Archivo roto o inexistente → []."""
+    now = now if now is not None else time.time()
+    try:
+        entries = json.loads(Path(path).read_text())
+    except Exception:
+        entries = []
+    if not isinstance(entries, list):
+        entries = []
+    return _prune(entries, now)
+
+
+def save_pending(path, entries):
+    """Escribe la cola atómica y en modo 600 (lleva texto de correos)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_prune(entries, time.time()),
+                              ensure_ascii=False, indent=1))
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+
+
+def _queued_text(raw, subject):
+    """Texto plano normalizado para la cola: asunto + cuerpo ya despojado de
+    HTML, máx PENDING_TEXT_MAX (20 KB). El LLM propone sobre esto."""
+    try:
+        msg = message_from_bytes(raw, policy=policy.default)
+    except Exception:
+        return str(subject or "")[:PENDING_TEXT_MAX]
+    try:
+        body = _body_text(msg)
+    except Exception:
+        body = ""
+    return (str(subject or "") + "\n" + body)[:PENDING_TEXT_MAX]
+
+
+def enqueue_pending(entries, msg, reason, text, now=None):
+    """Mete o refresca un correo en la cola. Si ya estaba, conserva queued_at
+    e intentos (las 6 h corren desde la primera vez)."""
+    ts = datetime.fromtimestamp(now if now is not None else time.time(),
+                                tz=timezone.utc).isoformat()
+    for e in entries:
+        if e.get("message_id") == msg.get("message_id"):
+            e.update(store=msg.get("store"), order_ref=msg.get("order_ref"),
+                     status=msg.get("status"), subject=msg.get("subject"),
+                     received_at=msg.get("received_at"),
+                     text=text[:PENDING_TEXT_MAX], reason=reason, msg=msg)
+            return entries
+    entries.append({
+        "message_id": msg.get("message_id"), "store": msg.get("store"),
+        "order_ref": msg.get("order_ref"), "status": msg.get("status"),
+        "subject": msg.get("subject"), "received_at": msg.get("received_at"),
+        "text": text[:PENDING_TEXT_MAX], "queued_at": ts, "intentos": 0,
+        "reason": reason, "msg": msg,
+    })
+    return entries
+
+
+def _valid_total(v):
+    """Total de una propuesta LLM: numérico finito >0 y ≤99999999.99 (las
+    mismas reglas que norm_amount/parse_money) o cadena normalizable."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        f = float(v)
+        if not math.isfinite(f) or f <= 0 or f > 99_999_999.99:
+            return None
+        return round(f, 2)
+    if isinstance(v, str):
+        return norm_amount(v)
+    return None
+
+
+def _valid_items(items):
+    """Items de una propuesta LLM: ≤20, cada uno con name ≤300 no vacío,
+    quantity entero 1-99 y price opcional válido (se mapea a unit_price)."""
+    if not isinstance(items, list) or not items or len(items) > 20:
+        return None
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            return None
+        name = it.get("name")
+        if not isinstance(name, str) or not (1 <= len(name.strip()) <= 300):
+            return None
+        q = it.get("quantity")
+        if isinstance(q, bool) or not isinstance(q, (int, float)) \
+                or not float(q).is_integer() or not (1 <= int(q) <= 99):
+            return None
+        d = {"name": name.strip(), "quantity": int(q)}
+        if "price" in it or "unit_price" in it:
+            p = _valid_total(it["price"] if "price" in it else it["unit_price"])
+            if p is None:
+                return None
+            d["unit_price"] = p
+        out.append(d)
+    return out
+
+
+def _msg_from_entry(e):
+    """Mensaje postable mínimo si la entrada no guarda el msg completo."""
+    m = {"store": e.get("store"), "order_ref": e.get("order_ref"),
+         "message_id": e.get("message_id"),
+         "received_at": e.get("received_at")}
+    if e.get("subject"):
+        m["subject"] = e["subject"]
+    if e.get("status"):
+        m["status"] = e["status"]
+    return m
+
+
+def validate_proposal(entry, prop):
+    """(mensaje completado, error|None) para la propuesta LLM.
+
+    Coherente = el message_id existe en la cola, trae al menos uno de
+    total/items y todos los campos pasan las mismas reglas que el ingest
+    (norm_amount, tope ±99999999.99, cotas de items). Lo que no cuadra →
+    error: la entrada se queda en la cola y suma intento."""
+    if not isinstance(prop, dict):
+        return None, "propuesta no es un objeto JSON"
+    mid = prop.get("message_id")
+    if not isinstance(mid, str) or not mid or mid != entry.get("message_id"):
+        return None, "message_id no existe en la cola"
+    has_total, has_items = "total" in prop, "items" in prop
+    if not has_total and not has_items:
+        return None, "propuesta sin total ni items"
+    total = items = None
+    if has_total:
+        total = _valid_total(prop.get("total"))
+        if total is None:
+            return None, "total inválido: numérico finito >0 y ≤99999999.99"
+    if has_items:
+        items = _valid_items(prop.get("items"))
+        if items is None:
+            return None, ("items inválidos: ≤20, name≤300, quantity 1-99, "
+                          "price opcional válido")
+    msg = dict(entry.get("msg") or _msg_from_entry(entry))
+    if total is not None:
+        msg["total"] = total
+    if items is not None:
+        msg["items"] = items
+    return msg, None
+
+
 # ---------------------------------------------------------------- capa live
 
 def himalaya_accounts():
@@ -815,7 +1008,7 @@ def post_batch(token, msgs):
     return None, "network_fail"
 
 
-def run(account, folder, args, state, token, summary):
+def run(account, folder, args, state, token, summary, qentries=None):
     acc = state["accounts"].setdefault(account, {})
     cursor = acc.get("last_uid")
     if cursor is None or args.fresh:
@@ -846,7 +1039,16 @@ def run(account, folder, args, state, token, summary):
             summary["rejects"][drop] += 1
             continue
         summary["candidates"] += len(msgs)
-        pending.extend(msgs)
+        for m in msgs:
+            # cola de espera: tienda+ref sí, pero falta importe o artículos
+            # → no se postea todavía; el LLM (Doveworker) propone esos campos
+            reason = defer_reason(m) if qentries is not None else None
+            if reason:
+                enqueue_pending(qentries, m, reason,
+                                _queued_text(raw, m.get("subject", "")))
+                summary["deferred"][reason] += 1
+            else:
+                pending.append(m)
         new_max = max(new_max, eid)
         if args.dry_run:
             for m in pending:
@@ -876,6 +1078,75 @@ def _flush(msgs, token, summary):
             summary["reject_detail"].append(state_rej)
 
 
+def _cmd_pending_apply(prop_path, pending_path, token):
+    """--pending-apply FICHERO: propuesta LLM {message_id,total?,items?}.
+    Valida con las mismas reglas que el ingest; si es coherente postea el
+    mensaje completado y saca la entrada. Si no cuadra, la entrada se queda
+    y suma intento; a los PENDING_MAX_TRIES intentos se postea tal cual
+    (nunca se pierde el correo)."""
+    try:
+        prop = json.loads(Path(prop_path).read_text())
+    except Exception as e:
+        print(f"propuesta ilegible: {e}", file=sys.stderr)
+        return 1
+    entries = load_pending(pending_path)
+    mid = prop.get("message_id") if isinstance(prop, dict) else None
+    entry = next((e for e in entries if e.get("message_id") == mid), None)
+    if entry is None:
+        print(f"message_id {mid!r} no está en la cola", file=sys.stderr)
+        return 1
+    msg, err = validate_proposal(entry, prop)
+    if msg is None:
+        entry["intentos"] = int(entry.get("intentos") or 0) + 1
+        save_pending(pending_path, entries)
+        if entry["intentos"] < PENDING_MAX_TRIES:
+            print(f"rechazada: {err}; intento "
+                  f"{entry['intentos']}/{PENDING_MAX_TRIES}", file=sys.stderr)
+            return 1
+        # 3 propuestas inválidas → se postea sin esos campos
+        _res, perr = post_batch(token, [dict(entry.get("msg")
+                                            or _msg_from_entry(entry))])
+        if perr:
+            print(f"post falló: {perr} (entrada se mantiene)", file=sys.stderr)
+            return 1
+        entries = [e for e in entries if e.get("message_id") != mid]
+        save_pending(pending_path, entries)
+        print(f"posted-sin-campos {mid} ({entry['intentos']} intentos fallidos)")
+        return 0
+    _res, perr = post_batch(token, [msg])
+    if perr:
+        print(f"post falló: {perr} (entrada se mantiene)", file=sys.stderr)
+        return 1
+    entries = [e for e in entries if e.get("message_id") != mid]
+    save_pending(pending_path, entries)
+    print(f"posted {mid}")
+    return 0
+
+
+def _cmd_pending_timeout(pending_path, token):
+    """--pending-timeout: entrada con más de PENDING_LLM_TIMEOUT (6 h) se
+    postea tal cual (sin esperar al LLM) y sale de la cola. Sin LLM no se
+    pierde nada."""
+    now = time.time()
+    entries = load_pending(pending_path, now)
+    expired = [e for e in entries
+               if now - _parse_iso(e.get("queued_at")).timestamp()
+               > PENDING_LLM_TIMEOUT]
+    if not expired:
+        print("timeout: sin entradas de más de 6 h")
+        return 0
+    posted, failed = [], []
+    for e in expired:
+        _res, perr = post_batch(token, [dict(e.get("msg")
+                                            or _msg_from_entry(e))])
+        (failed if perr else posted).append(e.get("message_id"))
+    gone = set(posted)
+    entries = [e for e in entries if e.get("message_id") not in gone]
+    save_pending(pending_path, entries)
+    print(f"timeout: posteados={len(posted)} fallidos={len(failed)}")
+    return 0 if not failed else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--account", action="append",
@@ -893,7 +1164,31 @@ def main(argv=None):
     ap.add_argument("--fresh", action="store_true",
                     help="ignora el cursor (relee 7 días; la app dira skipped)")
     ap.add_argument("--state", default=str(STATE_DEFAULT))
+    ap.add_argument("--no-defer", action="store_true",
+                    help="posta directamente, sin la cola de espera LLM")
+    ap.add_argument("--pending", default=os.environ.get("BUYAPP_PENDING",
+                                                        str(PENDING_DEFAULT)),
+                    help="fichero de la cola de espera (default ~/.local/state/"
+                         "buyapp/pending.json)")
+    ap.add_argument("--pending-list", action="store_true",
+                    help="imprime la cola en JSON y sale")
+    ap.add_argument("--pending-apply", metavar="FICHERO",
+                    help="aplica una propuesta LLM {message_id,total?,items?}")
+    ap.add_argument("--pending-timeout", action="store_true",
+                    help="posta tal cual las entradas con más de 6 h y sale")
     args = ap.parse_args(argv)
+    if args.pending_list:
+        print(json.dumps(load_pending(args.pending),
+                         ensure_ascii=False, indent=1))
+        return 0
+    if args.pending_apply or args.pending_timeout:
+        token = os.environ.get("INGEST_TOKEN", "")
+        if not token:
+            print("INGEST_TOKEN no definido en el entorno", file=sys.stderr)
+            return 2
+        if args.pending_apply:
+            return _cmd_pending_apply(args.pending_apply, args.pending, token)
+        return _cmd_pending_timeout(args.pending, token)
     token = os.environ.get("INGEST_TOKEN", "")
     if not token and not args.dry_run:
         print("INGEST_TOKEN no definido en el entorno", file=sys.stderr)
@@ -901,9 +1196,13 @@ def main(argv=None):
     state = load_state(args.state)
     summary = {"read": 0, "candidates": 0, "actions": {}, "post_fail": False,
                "budget_stop": False, "reject_detail": [], "seen_restore_fail": 0,
-               "rejects": Counter(), "t0": time.time()}
+               "rejects": Counter(), "deferred": Counter(), "t0": time.time()}
+    defer_on = not args.dry_run and not args.no_defer
+    qentries = load_pending(args.pending) if defer_on else None
     for acct in args.account or DEFAULT_ACCOUNTS:
-        run(acct, args.folder, args, state, token, summary)
+        run(acct, args.folder, args, state, token, summary, qentries)
+    if qentries is not None:
+        save_pending(args.pending, qentries)
     if not args.dry_run:
         state["rejects"] = (state.get("rejects", [])
                             + summary["reject_detail"])[-200:]
@@ -919,6 +1218,9 @@ def main(argv=None):
             f"{k}×{v}" for k, v in summary["rejects"].most_common()))
     for rd in summary["reject_detail"][:10]:
         print(f"rejected {rd['id']}: {rd['reason']}")
+    if summary["deferred"]:
+        print("en-cola: " + ", ".join(
+            f"{k}×{v}" for k, v in sorted(summary["deferred"].items())))
     return 0
 
 

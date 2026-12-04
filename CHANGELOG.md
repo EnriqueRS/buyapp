@@ -14,6 +14,13 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   Escala con evidencias reales: `sheinnotice.com→shein`, transportistas
   (gls/ecoscooting/glovo/…) descartados salvo pedido Amazon identificable, y
   artículos de Amazon tomados del asunto entrecomillado.
+- Cola de espera LLM en la rutina de correo: tienda+ref extraídas pero falta
+  importe o artículos → el correo no se postea y entra en
+  `~/.local/state/buyapp/pending.json` (600, TTL 24 h, máx. 50, texto ≤20 KB)
+  con motivo `falta_importe`/`falta_articulos`. Nuevos `--pending-list`,
+  `--pending-apply` (propuesta LLM validada con las reglas del ingest; a los 3
+  intentos inválidos se postea tal cual) y `--pending-timeout` (a las 6 h se
+  postea sin esperar al LLM); `--no-defer` desactiva la cola.
 - Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
   (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
   con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en

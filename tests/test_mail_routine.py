@@ -1,6 +1,12 @@
 """Tests del parser de la rutina de correo (scripts/mail_routine.py).
 Solo capa pura + dry-run con monkeypatch: nunca red, nunca himalaya real,
 nunca la BD."""
+import json
+import os
+import stat
+import time
+from datetime import datetime, timedelta, timezone
+
 from scripts import mail_routine as mr
 
 
@@ -488,3 +494,289 @@ def test_strip_html_bloques_y_comentarios():
                        '<script>var Tampoco = 1;</script><!-- 12345699 --><b>adiós</b>')
     assert "no{color" not in t and "Tampoco" not in t and "12345699" not in t
     assert "hola" in t and "adiós" in t
+
+
+# ---------------------------------------------------------- cola de espera LLM
+
+SIN_TOTAL = mail(
+    "Confirmación de pedido QW123456789",
+    "Tienda Demo <pedidos@tienda-demo.es>", "<q-1@tienda-demo.es>",
+    "Wed, 02 Dec 2026 12:00:00 +0100",
+    body="Pedido QW123456789 confirmado.\n"
+         "Bola árbol Navidad redonda x1 | 5.91 EUR\n")
+
+SIN_ITEMS = mail(
+    "Tu pedido ha sido enviado", "Temu <order-noreply@temu.com>",
+    "<q-2@temu.com>", "Thu, 03 Dec 2026 20:00:00 +0100",
+    body="Pedido TM20261201987654 enviado. Total: 15,98 €")
+
+
+def _fake_run(monkeypatch, tmp_path, raws, extra=()):
+    """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados)."""
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "list_ids",
+                        lambda a, f, s: [(int(i), False)
+                                         for i in sorted(raws, key=int)])
+    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
+    monkeypatch.setattr(mr, "restore_unseen", lambda a, f, e: True)
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    argv = ["--account", "cuenta-fake", "--state", str(tmp_path / "st.json"),
+            "--pending", str(tmp_path / "pending.json")] + list(extra)
+    return mr.main(argv), posted
+
+
+def _seed_cola(tmp_path, raw, reason):
+    """Entrada de cola real (build_messages + enqueue_pending) y la devuelve."""
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    entries = mr.enqueue_pending([], msgs[0], reason, "texto de prueba")
+    mr.save_pending(tmp_path / "pending.json", entries)
+    return msgs[0]
+
+
+def _run_apply(tmp_path, prop_dict):
+    prop = tmp_path / "prop.json"
+    prop.write_text(json.dumps(prop_dict))
+    return mr.main(["--pending-apply", str(prop), "--account", "c",
+                    "--pending", str(tmp_path / "pending.json")])
+
+
+def test_cola_no_encola_completos(monkeypatch, tmp_path):
+    # AMZ_OK trae total e items → se postea directo; la cola queda vacía
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AMZ_OK})
+    assert rc == 0 and len(posted) == 1
+    assert posted[0]["total"] == 59.9 and posted[0]["items"]
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_cola_encola_sin_importe(monkeypatch, tmp_path, capsys):
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": SIN_TOTAL})
+    assert rc == 0 and posted == []            # todavía no se postea
+    out = capsys.readouterr().out
+    assert "en-cola" in out and "falta_importe" in out
+    p = tmp_path / "pending.json"
+    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+    e = mr.load_pending(p)[0]
+    assert e["reason"] == "falta_importe"
+    assert e["message_id"] == "<q-1@tienda-demo.es>"
+    assert e["store"] == "tienda-demo" and e["order_ref"] == "QW123456789"
+    assert e["intentos"] == 0 and e["queued_at"] and e["received_at"]
+    assert "Bola árbol" in e["text"]
+    assert len(e["text"]) <= mr.PENDING_TEXT_MAX
+
+
+def test_cola_encola_sin_articulos(monkeypatch, tmp_path, capsys):
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": SIN_ITEMS})
+    assert rc == 0 and posted == []
+    assert "falta_articulos" in capsys.readouterr().out
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "falta_articulos"
+    assert e["msg"]["total"] == 15.98          # el importe sí está
+
+
+def test_no_defer_postea_directo(monkeypatch, tmp_path):
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": SIN_TOTAL},
+                           extra=["--no-defer"])
+    assert rc == 0 and len(posted) == 1
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_dry_run_no_escribe_cola(monkeypatch, tmp_path):
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [(1, False)])
+    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: SIN_TOTAL)
+    monkeypatch.setattr(mr, "restore_unseen", lambda a, f, e: True)
+    monkeypatch.setattr(mr.urllib.request, "urlopen",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("red!")))
+    rc = mr.main(["--dry-run", "--account", "c",
+                  "--state", str(tmp_path / "s.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert not (tmp_path / "pending.json").exists()   # dry-run no toca la cola
+
+
+def test_pending_apply_valido_postea_y_vacia(monkeypatch, tmp_path, capsys):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 10.86})
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["total"] == 10.86
+    assert posted[0]["store"] == "tienda-demo"
+    assert posted[0]["order_ref"] == "QW123456789"
+    assert mr.load_pending(tmp_path / "pending.json") == []  # sale de la cola
+    assert "posted" in capsys.readouterr().out
+
+
+def test_pending_apply_items_mapea_unit_price(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_ITEMS, "falta_articulos")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"],
+                               "items": [{"name": "Calcetines deportivos",
+                                          "quantity": 2, "price": 7.99}]})
+    assert rc == 0
+    assert posted[0]["items"] == [{"name": "Calcetines deportivos",
+                                   "quantity": 2, "unit_price": 7.99}]
+    assert posted[0]["total"] == 15.98         # el msg original se conserva
+
+
+def test_pending_apply_rechaza_totales_malos(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    for bad in (-5, 0, float("nan"), 1e308, "abc", None, True):
+        m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+        rc = _run_apply(tmp_path, {"message_id": m["message_id"],
+                                   "total": bad})
+        assert rc == 1, bad
+        assert posted == []
+        e = mr.load_pending(tmp_path / "pending.json")[0]
+        assert e["intentos"] == 1              # se queda y suma intento
+
+
+def test_pending_apply_rechaza_items_malos(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    bad_cases = [
+        [{"name": "X", "quantity": 0}],
+        [{"name": "X", "quantity": 100}],
+        [{"quantity": 1}],
+        [{"name": "", "quantity": 1}],
+        [{"name": "X", "quantity": 1, "price": "abc"}],
+        [{"name": "x" * 301, "quantity": 1}],
+        [{"name": f"i{i}", "quantity": 1} for i in range(21)],
+        [],
+    ]
+    for items in bad_cases:
+        m = _seed_cola(tmp_path, SIN_ITEMS, "falta_articulos")
+        rc = _run_apply(tmp_path, {"message_id": m["message_id"],
+                                   "items": items})
+        assert rc == 1
+        assert posted == []
+        e = mr.load_pending(tmp_path / "pending.json")[0]
+        assert e["intentos"] == 1
+
+
+def test_pending_apply_mid_desconocido_o_propuesta_vacia(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    mid = m["message_id"]
+    for prop in ({"message_id": "<otra@x.es>", "total": 10.0},
+                 {"message_id": mid},
+                 {"total": 10.0}):
+        assert _run_apply(tmp_path, prop) == 1
+        assert posted == []
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["intentos"] == 1                  # solo la propuesta vacía cuenta
+
+
+def test_pending_apply_tres_intentos_postea_tal_cual(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, SIN_TOTAL, "falta_importe")
+    mid = m["message_id"]
+    assert _run_apply(tmp_path, {"message_id": mid, "total": -5}) == 1
+    assert _run_apply(tmp_path, {"message_id": mid, "total": -5}) == 1
+    assert _run_apply(tmp_path, {"message_id": mid, "total": -5}) == 0
+    assert len(posted) == 1
+    assert "total" not in posted[0]            # se postea sin el campo fallón
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_pending_timeout_postea_solo_mayores_de_6h(monkeypatch, tmp_path):
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": []}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    msgs1, d1 = mr.build_messages(SIN_TOTAL)
+    msgs2, d2 = mr.build_messages(SIN_ITEMS)
+    assert d1 is None and d2 is None
+    entries = mr.enqueue_pending([], msgs1[0], "falta_importe", "t1")
+    mr.enqueue_pending(entries, msgs2[0], "falta_articulos", "t2")
+    mr.save_pending(tmp_path / "pending.json", entries)
+    # envejecer la primera 7 h; la segunda queda reciente
+    entries = mr.load_pending(tmp_path / "pending.json")
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=7)).isoformat()
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--pending-timeout", "--account", "c",
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == msgs1[0]["message_id"]
+    assert "total" not in posted[0]            # se postea tal cual
+    restantes = mr.load_pending(tmp_path / "pending.json")
+    assert len(restantes) == 1
+    assert restantes[0]["message_id"] == msgs2[0]["message_id"]
+
+
+def test_cola_ttl_24h_y_tope_50(monkeypatch, tmp_path):
+    p = tmp_path / "pending.json"
+    now = time.time()
+    fresh = {"message_id": "<nueva@x.es>", "store": "x", "order_ref": "123456",
+             "received_at": "2026-12-04T00:00:00+00:00", "subject": "s",
+             "text": "", "intentos": 0, "reason": "falta_importe", "msg": {},
+             "queued_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat()}
+    old = dict(fresh, message_id="<vieja@x.es>",
+               queued_at=datetime.fromtimestamp(now - 25 * 3600,
+                                                tz=timezone.utc).isoformat())
+    mr.save_pending(p, [old, fresh])
+    entries = mr.load_pending(p)
+    assert [e["message_id"] for e in entries] == ["<nueva@x.es>"]
+    # tope 50: se queda con las más recientes
+    many = [dict(fresh, message_id=f"<m{i}@x.es>",
+                 queued_at=datetime.fromtimestamp(now - 3600 + i,
+                                                  tz=timezone.utc).isoformat())
+            for i in range(55)]
+    mr.save_pending(p, many)
+    entries = mr.load_pending(p)
+    assert len(entries) == 50
+    assert entries[-1]["message_id"] == "<m54@x.es>"

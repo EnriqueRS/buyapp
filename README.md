@@ -98,6 +98,21 @@ set -a && . ./.env && set +a && python3 scripts/mail_routine.py --budget 300
   cursor ni toca la BD), `--limit` (máx. correos leídos, por defecto 200), `--budget`
   (segundos por ejecución), `--window-days`, `--fresh` (ignora cursor), `--state`
   (por defecto `~/.local/state/buyapp/routine_state.json`).
+- **Cola de espera LLM**: si el parser saca tienda y referencia pero le falta el
+  importe o los artículos, el correo NO se postea: entra en
+  `~/.local/state/buyapp/pending.json` (modo 600, TTL 24 h, máx. 50 entradas,
+  texto plano ≤20 KB) con motivo `falta_importe` / `falta_articulos`. El envío
+  al LLM lo hace la rutina del Leader; el script solo expone la cola:
+  - `--pending-list`: imprime las entradas en JSON.
+  - `--pending-apply FICHERO`: propuesta `{message_id, total?, items?}`. Se
+    valida con las mismas reglas del ingest (total finito >0 ≤99999999.99;
+    items ≤20, name ≤300, quantity 1-99, price opcional). Si es coherente,
+    postea el mensaje completado y saca la entrada; si no, la entrada se queda
+    y suma intento. A los 3 intentos inválidos se postea tal cual (nunca se
+    pierde el correo).
+  - `--pending-timeout`: posta tal cual las entradas con más de 6 h y las saca.
+  - `--no-defer`: desactiva la cola y postea directamente (no actúa en
+    `--dry-run`, que nunca escribe la cola).
 - Cursor: último id IMAP procesado por cuenta; sin cursor, ventana de 7 días. Solo
   INBOX. Idempotencia por `message_id` (cabecera tal cual; SHA-256 si >100): reenviar
   da `skipped`.
