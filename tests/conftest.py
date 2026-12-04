@@ -34,6 +34,7 @@ def auth():
 
 def msg(mid_suffix, order_ref, **kw):
     body = {"message_id": MID_PREFIX + mid_suffix, "store": TEST_STORE,
-            "order_ref": order_ref}
+            "order_ref": order_ref,
+            "received_at": kw.pop("received_at", "2026-12-04T12:00:00Z")}
     body.update(kw)
     return body

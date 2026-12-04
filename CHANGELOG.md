@@ -26,6 +26,13 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
 
 ### Fixed
+- `received_at` obligatorio en `/api/ingest` (CONTRACT v1): mensaje sin fecha →
+  `rejected` ("falta received_at"), traiga status o no, sin tocar el pedido ni
+  marcarlo como procesado. Antes un mensaje sin fecha saltaba el guard de
+  monotonía y podía retroceder pedidos.
+- Piso de estados terminales: desde `delivered`/`cancelled`/`returned` el ingest
+  solo acepta `returned`; ningún correo (aunque sea de fecha futura) reactiva a
+  estados intermedios. El PATCH manual sigue siendo override libre.
 - Regresión de estado por correos fuera de orden (QA): guard de monotonía en
   ingest — mensajes anteriores al último evento no cambian estado, no crean
   evento, no reemplazan artículos y solo rellenan campos vacíos.

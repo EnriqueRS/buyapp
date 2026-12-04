@@ -13,6 +13,7 @@ CANONICAL_STATUSES = (
     "delivered", "cancelled", "returned",
 )
 ACTIVE_STATUSES = ("confirmed", "preparing", "shipped", "out_for_delivery")
+TERMINAL_STATUSES = ("delivered", "cancelled", "returned")
 
 STATUS_LABELS = {
     "confirmed": "Confirmado",
@@ -248,6 +249,10 @@ def process_message(conn, msg: dict) -> dict:
         return _result(mid, None, "rejected", "falta store")
     if not ref:
         return _result(mid, None, "rejected", "falta order_ref")
+    if received_at is None:
+        # CONTRACT v1: received_at obligatorio — sin fecha no se puede aplicar el
+        # guard de monotonía (QA 2026-12-04). Rechazo sin marcar como procesado.
+        return _result(mid, None, "rejected", "falta received_at")
 
     status = str(msg["status"]).strip().lower() if msg.get("status") else None
     if status is not None and status not in CANONICAL_STATUSES:
@@ -329,7 +334,7 @@ def process_message(conn, msg: dict) -> dict:
         last_ev = conn.execute(
             "SELECT max(occurred_at) AS m FROM order_events WHERE order_id = %s",
             (oid,)).fetchone()["m"]
-        msg_time = received_at or dt.datetime.now(dt.timezone.utc)
+        msg_time = received_at
         stale = last_ev is not None and msg_time < last_ev
         new_status = new_vals["status"]
         if new_status is not None and new_status == cur["status"]:
@@ -337,6 +342,10 @@ def process_message(conn, msg: dict) -> dict:
         if new_status is not None and last_ev is not None:
             if stale:
                 new_status = None
+            elif (cur["status"] in TERMINAL_STATUSES
+                  and new_status != "returned"):
+                new_status = None  # piso terminal (QA 2026-12-04): desde
+                # delivered/cancelled/returned solo se acepta returned, ni con fecha futura
             elif (FLOW_RANK[new_status] < FLOW_RANK[cur["status"]]
                   and msg_time <= last_ev):
                 new_status = None

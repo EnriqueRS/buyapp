@@ -87,7 +87,8 @@ def test_rechazo_sin_order_ref_sin_romper_lote(client, auth):
     assert r[1]["action"] == "created"
     # el rechazado no queda en processed_messages: reenviarlo corregido se crea
     fixed = {"message_id": MID_FIX, "store": TEST_STORE,
-             "order_ref": "X-REJECT-FIX", "status": "shipped"}
+             "order_ref": "X-REJECT-FIX", "status": "shipped",
+             "received_at": "2026-12-04T12:00:00Z"}
     r2 = client.post("/api/ingest", headers=auth,
                      json={"messages": [fixed]}).json()["results"][0]
     assert r2["action"] == "created"
@@ -398,3 +399,85 @@ def test_csrf_esquema_y_puerto_real(client, auth):
     q = client.post(f"/orders/{oid}/status", data={"status": "returned"},
                     headers=host, follow_redirects=False)
     assert q.status_code == 303
+
+
+# ---- CONTRACT v1: received_at obligatorio y piso de terminales ----
+
+def test_sin_received_at_rejectado_sin_tocar_nada(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("nr1", "X-NORECV", status="delivered",
+            received_at="2020-06-01T10:00:00Z")]}).json()["results"][0]
+    oid = r["order_id"]
+
+    # con status y sin received_at → rejected
+    bad = {"message_id": MID_OF("nr2"), "store": TEST_STORE,
+           "order_ref": "X-NORECV", "status": "confirmed"}
+    r2 = client.post("/api/ingest", headers=auth,
+                     json={"messages": [bad]}).json()["results"][0]
+    assert r2["action"] == "rejected" and r2["reason"] == "falta received_at"
+
+    # sin status y sin received_at → también rejected (coherencia del contrato)
+    bad2 = {"message_id": MID_OF("nr3"), "store": TEST_STORE,
+            "order_ref": "X-NORECV", "tracking_number": "X"}
+    r3 = client.post("/api/ingest", headers=auth,
+                     json={"messages": [bad2]}).json()["results"][0]
+    assert r3["action"] == "rejected" and r3["reason"] == "falta received_at"
+
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["status"] == "delivered" and o["tracking_number"] is None
+    assert len(o["events"]) == 1, "los rechazados no tocan el pedido"
+
+    # nr2 no quedó marcado como procesado: reenviarlo con fecha se procesa
+    fixed = {"message_id": MID_OF("nr2"), "store": TEST_STORE,
+             "order_ref": "X-NORECV", "status": "shipped",
+             "received_at": "2020-06-02T10:00:00Z"}
+    r4 = client.post("/api/ingest", headers=auth,
+                     json={"messages": [fixed]}).json()["results"][0]
+    assert r4["action"] in ("updated", "unchanged")
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "delivered", \
+        "piso terminal: ni con fecha posterior a un evento de 2020 baja a shipped"
+
+
+def test_piso_estados_terminales_aunque_la_fecha_futuro(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("fl1", "X-FLOOR", status="delivered",
+            received_at="2020-01-01T00:00:00Z", total=10)]}).json()["results"][0]
+    oid = r["order_id"]
+
+    # correo futuro que baja a shipped: ignorado, sin evento
+    r2 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("fl2", "X-FLOOR", status="shipped",
+            received_at="2027-01-01T00:00:00Z")]}).json()["results"][0]
+    assert r2["action"] == "unchanged"
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["status"] == "delivered" and len(o["events"]) == 1
+
+    # delivered → returned sí se acepta (avanzar dentro de terminales)
+    r3 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("fl3", "X-FLOOR", status="returned",
+            received_at="2027-06-01T00:00:00Z")]}).json()["results"][0]
+    assert r3["action"] == "updated"
+    o = client.get(f"/api/orders/{oid}").json()
+    assert o["status"] == "returned" and len(o["events"]) == 2
+
+    # y desde returned ya no se baja ni a delivered, aunque la fecha sea futura
+    r4 = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("fl4", "X-FLOOR", status="delivered",
+            received_at="2027-07-01T00:00:00Z")]}).json()["results"][0]
+    assert r4["action"] == "unchanged"
+    assert client.get(f"/api/orders/{oid}").json()["status"] == "returned"
+
+
+def test_patch_manual_si_puede_reactivar(client, auth):
+    r = client.post("/api/ingest", headers=auth, json={"messages": [
+        msg("pm1", "X-REACT", status="delivered",
+            received_at="2020-01-01T00:00:00Z")]}).json()["results"][0]
+    p = client.patch(f"/api/orders/{r['order_id']}", headers=auth,
+                     json={"status": "shipped"})
+    assert p.status_code == 200 and p.json()["status"] == "shipped", \
+        "el override manual sigue libre (intencional)"
+
+
+def MID_OF(suffix):
+    from conftest import MID_PREFIX
+    return MID_PREFIX + suffix
