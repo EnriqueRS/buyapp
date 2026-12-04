@@ -57,8 +57,10 @@ CREATE TABLE IF NOT EXISTS processed_messages (
 CREATE INDEX IF NOT EXISTS orders_status_idx    ON orders (status);
 CREATE INDEX IF NOT EXISTS orders_store_idx     ON orders (store);
 CREATE INDEX IF NOT EXISTS orders_updated_idx   ON orders (updated_at DESC);
+CREATE INDEX IF NOT EXISTS orders_placed_idx    ON orders (placed_at DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS order_items_order_idx  ON order_items (order_id);
 CREATE INDEX IF NOT EXISTS order_events_order_idx ON order_events (order_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS order_events_status_idx ON order_events (order_id, status);
 
 -- updated_at automático en cualquier UPDATE
 CREATE OR REPLACE FUNCTION buyapp_touch_updated_at() RETURNS trigger AS $$

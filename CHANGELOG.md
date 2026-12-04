@@ -11,6 +11,19 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   healthcheck, seed de datos demo y tests pytest de los casos del SPEC.
 - Tests de seguridad (XSS por esquema de URL, anti-CSRF por Origin,
   límite de cuerpo y de longitud de campos, `openapi.json` oculto).
+- Histórico (`/history`): vista de archivo de todos los pedidos con rango
+  `desde`/`hasta` sobre `placed_at` (por defecto 12 meses), tienda, estado, `q`,
+  orden `placed_at DESC` con nulos al final y paginación de 50 con total.
+  `GET /api/orders` acepta `from`/`to`/`page` (+`limit`) y devuelve `total` en modo
+  paginado sin cambiar el comportamiento por defecto; filas con `delivered_at`.
+- Estadísticas (`/stats` y `GET /api/stats`): KPIs (pedidos, gasto, ticket medio,
+  entregados, días medios hasta entrega, % cancelados/devueltos) y desgloses
+  por mes/tienda/estado/top 5 artículos, agregados en SQL y barras CSS puras.
+- Navegación En curso · Histórico · Estadísticas en la cabecera;
+  índices `orders(placed_at)` y `order_events(order_id, status)`;
+  seed demo con fechas repartidas en ~2 meses.
+- Tests de histórico/estadísticas (bordes inclusivos, paginación con total,
+  `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
 
 ### Fixed
 - Regresión de estado por correos fuera de orden (QA): guard de monotonía en

@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Estadísticas{% endblock %}
+{% block content %}
+<form class="fsearch hfilter" method="get" action="/stats">
+  <label>Desde <input type="date" name="from" value="{{ s.period.from }}"></label>
+  <label>Hasta <input type="date" name="to" value="{{ s.period.to }}"></label>
+  <select name="store">
+    <option value="">Todas las tiendas</option>
+    {% for st in stores %}
+    <option value="{{ st }}" {% if store == st %}selected{% endif %}>{{ st | capitalize }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Aplicar</button>
+</form>
+
+{% set t = s.totals %}
+<section class="stats kpis">
+  <div class="stat"><span class="statnum">{{ t.orders }}</span><span class="statlbl">pedidos</span></div>
+  <div class="stat"><span class="statnum">{{ t.spend | money }}</span><span class="statlbl">gasto total</span></div>
+  <div class="stat"><span class="statnum">{{ t.avg_ticket | money }}</span><span class="statlbl">ticket medio</span></div>
+  <div class="stat"><span class="statnum">{{ t.delivered }}</span><span class="statlbl">entregados</span></div>
+  <div class="stat"><span class="statnum">{{ t.avg_delivery_days | round(1) if t.delivered else '—' }}</span>
+    <span class="statlbl">días hasta entrega</span></div>
+  <div class="stat"><span class="statnum">{{ t.cancel_rate | pct }}</span><span class="statlbl">cancelados</span></div>
+  <div class="stat"><span class="statnum">{{ t.return_rate | pct }}</span><span class="statlbl">devueltos</span></div>
+</section>
+
+{% macro empty_block(txt) %}<p class="empty">{{ txt }}</p>{% endmacro %}
+
+<section class="panel">
+  <h2>Por mes</h2>
+  {% if t.orders %}
+  {% for m in s.by_month %}
+  <div class="brow">
+    <span class="blabel">{{ m.month }}</span>
+    <div class="bs">
+      <div class="btrack"><div class="bfill b-mint" style="width: {{ m.p_orders }}%"></div></div>
+      <div class="btrack"><div class="bfill b-amber" style="width: {{ m.p_spend }}%"></div></div>
+    </div>
+    <span class="bval">{{ m.orders }} ped · {{ m.spend | money }}</span>
+  </div>
+  {% endfor %}
+  <p class="hint"><span class="key b-mint"></span>pedidos&nbsp;&nbsp;<span class="key b-amber"></span>gasto</p>
+  {% else %}{{ empty_block("Sin pedidos en el periodo.") }}{% endif %}
+</section>
+
+<div class="cols2">
+  <section class="panel">
+    <h2>Por tienda</h2>
+    {% if s.by_store %}
+    {% for r in s.by_store %}
+    <div class="brow">
+      <span class="blabel">{{ r.store | capitalize }}</span>
+      <div class="btrack"><div class="bfill b-amber" style="width: {{ r.p_spend }}%"></div></div>
+      <span class="bval">{{ r.orders }} ped · {{ r.spend | money }} · ticket {{ r.avg_ticket | money }}</span>
+    </div>
+    {% endfor %}
+    {% else %}{{ empty_block("Sin datos.") }}{% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>Por estado</h2>
+    {% if t.orders %}
+    {% for r in s.by_status %}
+    {% if r.count %}
+    <div class="brow">
+      <span class="blabel">{{ STATUS_LABELS[r.status] }}</span>
+      <div class="btrack"><div class="bfill st-fill-{{ r.status }}" style="width: {{ r.p_count }}%"></div></div>
+      <span class="bval">{{ r.count }}</span>
+    </div>
+    {% endif %}
+    {% endfor %}
+    {% else %}{{ empty_block("Sin datos.") }}{% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Top 5 artículos</h2>
+  {% if s.top_items %}
+  {% for it in s.top_items %}
+  <div class="brow">
+    <span class="blabel tname" title="{{ it.name }}">{{ it.name }}</span>
+    <div class="btrack"><div class="bfill b-mint" style="width: {{ it.p_units }}%"></div></div>
+    <span class="bval">{{ it.units }} ud · {{ it.spend | money }}</span>
+  </div>
+  {% endfor %}
+  {% else %}{{ empty_block("Sin artículos registrados en el periodo.") }}{% endif %}
+</section>
+{% endblock %}

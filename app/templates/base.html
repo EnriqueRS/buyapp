@@ -10,6 +10,11 @@
 <header class="top">
   <a class="brand" href="/">Buy<span>App</span></a>
   <span class="brandnote">pedidos online en curso</span>
+  <nav class="nav">
+    <a class="{% if active == 'cursos' %}on{% endif %}" href="/">En curso</a>
+    <a class="{% if active == 'history' %}on{% endif %}" href="/history">Histórico</a>
+    <a class="{% if active == 'stats' %}on{% endif %}" href="/stats">Estadísticas</a>
+  </nav>
 </header>
 {% block content %}{% endblock %}
 <footer class="foot">buyapp · datos locales · sin CDNs ni rastreo</footer>

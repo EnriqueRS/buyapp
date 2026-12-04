@@ -257,3 +257,100 @@ def test_total_coma_en_ingest(client, auth):
         msg("t1", "X-COMMA", status="confirmed", total="59,90")]}).json()["results"][0]
     o = client.get(f"/api/orders/{r['order_id']}").json()
     assert float(o["total"]) == 59.90
+
+
+# ---- histórico y estadísticas ----
+
+def test_api_orders_from_to_inclusivos(client, auth):
+    for suf, ref, placed in (("f1", "X-FROM-A", "2026-10-01"),
+                             ("f2", "X-FROM-B", "2026-11-01"),
+                             ("f3", "X-FROM-C", "2026-12-01")):
+        client.post("/api/ingest", headers=auth, json={"messages": [
+            msg(suf, ref, status="shipped", placed_at=f"{placed}T12:00:00Z")]})
+    r = client.get("/api/orders", params={"store": TEST_STORE,
+                                          "from": "2026-10-01",
+                                          "to": "2026-11-01"}).json()
+    refs = {o["external_ref"] for o in r["orders"]}
+    assert refs == {"X-FROM-A", "X-FROM-B"}, "bordes de fecha inclusivos"
+    assert r["total"] == 2
+    assert r["orders"][0]["external_ref"] == "X-FROM-B", "placed_at DESC"
+
+
+def test_api_orders_paginacion_con_total(client, auth):
+    st = TEST_STORE + "-pg"
+    for suf, ref, placed in (("p1", "X-PG-1", "2026-09-01"),
+                             ("p2", "X-PG-2", "2026-09-02"),
+                             ("p3", "X-PG-3", "2026-09-03")):
+        client.post("/api/ingest", headers=auth, json={"messages": [
+            dict(msg(suf, ref, status="shipped", placed_at=f"{placed}T12:00:00Z"),
+                 store=st)]})
+    r1 = client.get("/api/orders", params={"store": st, "page": 1,
+                                           "limit": 2}).json()
+    assert [o["external_ref"] for o in r1["orders"]] == ["X-PG-3", "X-PG-2"]
+    assert r1["total"] == 3 and r1["page"] == 1 and r1["pages"] == 2
+    r2 = client.get("/api/orders", params={"store": st, "page": 2,
+                                           "limit": 2}).json()
+    assert [o["external_ref"] for o in r2["orders"]] == ["X-PG-1"]
+    assert r2["total"] == 3
+
+
+def test_api_stats_bd_vacia_sin_500(client, auth):
+    r = client.get("/api/stats", params={"store": TEST_STORE + "-none",
+                                         "from": "2000-01-01",
+                                         "to": "2000-12-31"})
+    assert r.status_code == 200
+    j = r.json()
+    assert j["totals"] == {"orders": 0, "spend": 0.0, "avg_ticket": 0.0,
+                           "delivered": 0, "avg_delivery_days": 0.0,
+                           "cancel_rate": 0.0, "return_rate": 0.0}
+    assert j["by_store"] == [] and j["top_items"] == []
+    assert all(x["orders"] == 0 for x in j["by_month"])
+    assert [x["count"] for x in j["by_status"]] == [0] * 7
+
+
+def test_api_stats_metricas(client, auth):
+    st = TEST_STORE + "-mt"
+    m = lambda suf, **kw: dict(msg(suf, kw.pop("ref"), **kw), store=st)
+    client.post("/api/ingest", headers=auth, json={"messages": [
+        # 1) no cancelado con total → gasta
+        m("s1", ref="X-MT-1", status="confirmed", total=100,
+          placed_at="2026-11-01T12:00:00Z", received_at="2026-11-01T12:00:00Z",
+          items=[{"name": "Taza", "quantity": 2, "unit_price": 50}]),
+        # 2) cancelado: cuenta como pedido y rate, fuera del gasto
+        m("s2", ref="X-MT-2", status="cancelled", total=50,
+          placed_at="2026-11-02T12:00:00Z", received_at="2026-11-02T12:00:00Z",
+          items=[{"name": "Paraguas", "quantity": 1, "unit_price": 50}]),
+        # 3) entregado: placed 10-nov, delivered 15-nov → 5 días
+        m("s3", ref="X-MT-3", status="confirmed", total=30,
+          placed_at="2026-11-10T12:00:00Z", received_at="2026-11-10T12:00:00Z"),
+        m("s4", ref="X-MT-3", status="delivered", received_at="2026-11-15T12:00:00Z"),
+    ]})
+    j = client.get("/api/stats", params={"store": st, "from": "2026-10-01",
+                                         "to": "2026-11-30"}).json()
+    t = j["totals"]
+    assert t["orders"] == 3
+    assert t["spend"] == 130.0, "el cancelado queda fuera del gasto"
+    # ticket medio coherente con el gasto: 130 entre los 2 pedidos no cancelados
+    # con total (el texto literal del SPEC dividiría por los 3; documentado)
+    assert t["avg_ticket"] == 65.0
+    assert t["delivered"] == 1
+    assert t["avg_delivery_days"] == 5.0
+    assert t["cancel_rate"] == round(1 / 3, 4)
+    assert t["return_rate"] == 0.0
+    nov = [x for x in j["by_month"] if x["month"] == "2026-11"][0]
+    assert nov["orders"] == 3 and nov["spend"] == 130.0
+    assert j["by_store"] == [{"store": st, "orders": 3, "spend": 130.0,
+                              "avg_ticket": 65.0}]
+    tops = {x["name"]: x for x in j["top_items"]}
+    assert tops["Taza"]["units"] == 2 and tops["Taza"]["spend"] == 100.0
+    assert tops["Paraguas"]["units"] == 1 and tops["Paraguas"]["spend"] == 0.0, \
+        "unidades cuentan, gasto del cancelado no"
+    assert {x["status"]: x["count"] for x in j["by_status"]}["cancelled"] == 1
+
+
+def test_paginas_html_navegacion(client):
+    for path in ("/history", "/stats"):
+        r = client.get(path)
+        assert r.status_code == 200
+        assert 'class="nav"' in r.text
+        assert "Histórico" in r.text and "Estadísticas" in r.text

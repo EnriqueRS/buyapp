@@ -49,11 +49,11 @@ def seed(conn) -> int:
              placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=2),
              items=[("Cargador USB-C 100W", 1, "21.99"), ("Cable USB-C 3m", 1, "3.00")]),
         dict(store="aliexpress", ref="DEMO-810293847566", status="shipped",
-             total=Decimal("13.50"), currency="EUR", eta=today - dt.timedelta(days=3),
+             total=Decimal("13.50"), currency="EUR", eta=today - dt.timedelta(days=50),
              carrier="Cainiao", tn="LP9988776655CN",
              tu="https://global.cainiao.com/detail.htm?mailNoList=LP9988776655CN",
              title="Lote de 10 ganchos adhesivos",
-             placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=18),
+             placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=65),
              items=[("Ganchos adhesivos 10 uds", 1, "6.75"), ("Soporte mural baño", 1, "6.75")]),
         dict(store="shein", ref="DEMO-GL2024X889900", status="preparing",
              total=Decimal("31.20"), currency="EUR", eta=today + dt.timedelta(days=6),
@@ -66,10 +66,10 @@ def seed(conn) -> int:
              placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6),
              items=[("Xiaomi Redmi Pad SE 8/256", 1, "189.00")]),
         dict(store="pccomponentes", ref="DEMO-PCC-2024-554433", status="delivered",
-             total=Decimal("74.85"), currency="EUR", eta=today - dt.timedelta(days=2),
+             total=Decimal("74.85"), currency="EUR", eta=today - dt.timedelta(days=35),
              carrier="GLS", tn="GLS5544332211", tu="https://gls-group.com/ES/es/home/",
              title="SSD NVMe 1TB + pasta térmica",
-             placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=9),
+             placed=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=40),
              items=[("SSD NVMe 1TB Kingston NV3", 1, "69.90"), ("Pasta térmica MX-4", 1, "4.95")]),
     ]
     for o in orders:
@@ -96,11 +96,13 @@ def seed(conn) -> int:
                  o["carrier"], o["tn"], o["tu"], o["title"],
                  "pedido de ejemplo (seed_demo)")).fetchone()["id"]
             conn.execute("INSERT INTO order_events (order_id, status, occurred_at, source) "
-                         "VALUES (%s,%s,%s,'email')",
-                         (oid, o["status"], o["placed"]))
+                         "VALUES (%s,'confirmed',%s,'email')",
+                         (oid, o["placed"]))
             if o["status"] != "confirmed":
-                conn.execute("INSERT INTO order_events (order_id, status, source, note) "
-                             "VALUES (%s,%s,'email','seguimiento demo')", (oid, o["status"]))
+                conn.execute("INSERT INTO order_events "
+                             "(order_id, status, occurred_at, source, note) "
+                             "VALUES (%s,%s,%s,'email','seguimiento demo')",
+                             (oid, o["status"], o["placed"] + dt.timedelta(days=5)))
         conn.execute("DELETE FROM order_items WHERE order_id=%s", (oid,))
         for name, qty, price in o["items"]:
             conn.execute("INSERT INTO order_items (order_id, name, quantity, unit_price) "

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -49,6 +49,16 @@ def _madrid_dt(value) -> str:
     return str(value)
 
 
+def _madrid_date(value) -> str:
+    if not value:
+        return "—"
+    if isinstance(value, dt.datetime):
+        return value.astimezone(MADRID).strftime("%d/%m/%Y")
+    if isinstance(value, dt.date):
+        return value.strftime("%d/%m/%Y")
+    return str(value)
+
+
 def _es_date(value) -> str:
     if not value:
         return "—"
@@ -72,6 +82,7 @@ def _is_late(order) -> bool:
 
 
 templates.env.filters["madrid_dt"] = _madrid_dt
+templates.env.filters["madrid_date"] = _madrid_date
 templates.env.filters["es_date"] = _es_date
 templates.env.filters["money"] = _money
 templates.env.globals["STATUS_LABELS"] = svc.STATUS_LABELS
@@ -86,6 +97,13 @@ def require_token(request: Request) -> None:
     if not expected or not hmac.compare_digest(  # audit M3: tiempo constante
             header.encode("utf-8"), f"Bearer {expected}".encode("utf-8")):
         raise HTTPException(status_code=401, detail="token de ingest no válido")
+
+
+def _pct(v) -> str:
+    return f"{round(float(v) * 100, 1):g}%"
+
+
+templates.env.filters["pct"] = _pct
 
 
 # ---------- API ----------
@@ -124,11 +142,34 @@ def ingest(request: Request, payload: dict):
 
 @app.get("/api/orders")
 def api_orders(status: str | None = None, store: str | None = None,
-               q: str | None = None, limit: int = 300):
-    limit = max(1, min(limit, 500))
+               q: str | None = None, limit: int | None = None,
+               date_from: str | None = Query(None, alias="from"),
+               date_to: str | None = Query(None, alias="to"),
+               page: int | None = None):
+    """Sin from/to/page: comportamiento histórico (lista hasta 300, sin total).
+    Con cualquiera de ellos: modo paginado (placed_at DESC, 50/página) y total."""
+    page = max(1, page) if page else None
+    df, dt_ = svc.parse_date(date_from), svc.parse_date(date_to)
     with db.pool.connection() as conn:
-        rows = svc.query_orders(conn, status=status, store=store, q=q, limit=limit)
-    return {"orders": [dict(r) for r in rows]}
+        rows, total = svc.query_orders(conn, status=status, store=store, q=q,
+                                       limit=limit, date_from=df, date_to=dt_,
+                                       page=page)
+    out = {"orders": rows}
+    if total is not None:
+        per = min(max(limit or 50, 1), 500)
+        out["total"] = total
+        out["page"] = page or 1
+        out["pages"] = (total + per - 1) // per if total else 0
+    return out
+
+
+@app.get("/api/stats")
+def api_stats(date_from: str | None = Query(None, alias="from"),
+              date_to: str | None = Query(None, alias="to"),
+              store: str | None = None):
+    with db.pool.connection() as conn:
+        return svc.compute_stats(conn, date_from=date_from, date_to=date_to,
+                                 store=store)
 
 
 @app.get("/api/orders/{oid}")
@@ -163,13 +204,72 @@ def index(request: Request, status: str | None = None, store: str | None = None,
     if status and status not in svc.CANONICAL_STATUSES:
         status = None
     with db.pool.connection() as conn:
-        orders = svc.query_orders(conn, status=status, store=store, q=q)
+        orders, _ = svc.query_orders(conn, status=status, store=store, q=q)
         stats = svc.counters(conn)
         stores = [r["store"] for r in conn.execute(
             "SELECT DISTINCT store FROM orders ORDER BY store")]
     return templates.TemplateResponse(request, "index.html", {
         "orders": orders, "stats": stats, "stores": stores,
         "status": status or "", "store": store or "", "q": q or "",
+        "active": "cursos",
+    })
+
+
+def _page_args(page: int, **params) -> str:
+    from urllib.parse import urlencode
+    qs = {k: v for k, v in params.items() if v not in (None, "")}
+    qs["page"] = page
+    return urlencode(qs)
+
+
+@app.get("/history", response_class=HTMLResponse)
+def history(request: Request, desde: str | None = None, hasta: str | None = None,
+            store: str | None = None, status: str | None = None,
+            q: str | None = None, page: int = 1):
+    if status and status not in svc.CANONICAL_STATUSES:
+        status = None
+    d0, d1 = svc.default_period()
+    df = svc.parse_date(desde) or d0
+    dh = svc.parse_date(hasta) or d1
+    page = max(1, page)
+    per = 50
+    with db.pool.connection() as conn:
+        orders, total = svc.query_orders(conn, status=status, store=store, q=q,
+                                         date_from=df, date_to=dh, page=page)
+        stores = [r["store"] for r in conn.execute(
+            "SELECT DISTINCT store FROM orders ORDER BY store")]
+    pages = max(1, -(-total // per))
+    return templates.TemplateResponse(request, "history.html", {
+        "orders": orders, "total": total, "page": min(page, pages), "pages": pages,
+        "per": per, "stores": stores, "desde": df.isoformat(), "hasta": dh.isoformat(),
+        "status": status or "", "store": store or "", "q": q or "",
+        "page_args": _page_args, "active": "history",
+    })
+
+
+@app.get("/stats", response_class=HTMLResponse)
+def stats_page(request: Request,
+               date_from: str | None = Query(None, alias="from"),
+               date_to: str | None = Query(None, alias="to"),
+               store: str | None = None):
+    with db.pool.connection() as conn:
+        s = svc.compute_stats(conn, date_from=date_from, date_to=date_to, store=store)
+        stores = [r["store"] for r in conn.execute(
+            "SELECT DISTINCT store FROM orders ORDER BY store")]
+
+    def _scale(rows, key, target):
+        m = max((r[key] for r in rows), default=0)
+        for r in rows:
+            r[target] = round(r[key] / m * 100, 1) if m else 0.0
+
+    _scale(s["by_month"], "orders", "p_orders")
+    _scale(s["by_month"], "spend", "p_spend")
+    _scale(s["by_store"], "spend", "p_spend")
+    _scale(s["by_status"], "count", "p_count")
+    _scale(s["top_items"], "units", "p_units")
+    return templates.TemplateResponse(request, "stats.html", {
+        "s": s, "stores": stores, "store": store or "",
+        "active": "stats",
     })
 
 

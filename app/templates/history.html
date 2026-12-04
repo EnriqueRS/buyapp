@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Histórico{% endblock %}
+{% block content %}
+<form class="fsearch hfilter" method="get" action="/history">
+  <label>Desde <input type="date" name="desde" value="{{ desde }}"></label>
+  <label>Hasta <input type="date" name="hasta" value="{{ hasta }}"></label>
+  <select name="store">
+    <option value="">Todas las tiendas</option>
+    {% for st in stores %}
+    <option value="{{ st }}" {% if store == st %}selected{% endif %}>{{ st | capitalize }}</option>
+    {% endfor %}
+  </select>
+  <select name="status">
+    <option value="">Todos los estados</option>
+    {% for s in CANONICAL %}
+    <option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ STATUS_LABELS[s] }}</option>
+    {% endfor %}
+  </select>
+  <input type="search" name="q" placeholder="Nº pedido, artículo, tienda…" value="{{ q }}">
+  <button type="submit">Filtrar</button>
+</form>
+
+<p class="hint">Del {{ desde | es_date }} al {{ hasta | es_date }} · {{ total }}
+  pedido{{ '' if total == 1 else 's' }} de {{ per }} por página</p>
+
+{% if orders %}
+<table class="histo">
+  <thead><tr>
+    <th>Fecha</th><th>Tienda</th><th>Nº pedido</th><th>Artículo</th>
+    <th class="num">Importe</th><th>Estado</th><th>Entregado</th>
+  </tr></thead>
+  <tbody>
+  {% for o in orders %}
+    <tr class="hrow">
+      <td data-l="Fecha">{{ o.placed_at | madrid_date if o.placed_at else '—' }}</td>
+      <td data-l="Tienda"><span class="store">{{ o.store | capitalize }}</span></td>
+      <td data-l="Pedido">
+        <a class="hlink" href="/orders/{{ o.id }}">{{ o.external_ref }}</a>
+        {% if o.tracking_url %}<a class="miniext" href="{{ o.tracking_url }}"
+             rel="noopener noreferrer" referrerpolicy="no-referrer" target="_blank"
+             title="seguimiento">↗</a>{% endif %}
+      </td>
+      <td data-l="Artículo" class="htitle">
+        <a href="/orders/{{ o.id }}">{{ o.title or (o.item_count ~ ' artículo' ~ ('s' if o.item_count != 1 else '')) }}</a></td>
+      <td data-l="Importe" class="num">{{ o.total | money(o.currency) }}</td>
+      <td data-l="Estado"><span class="badge st-{{ o.status }}">{{ STATUS_LABELS[o.status] }}</span></td>
+      <td data-l="Entregado">{{ o.delivered_at | madrid_date if o.delivered_at else '—' }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<div class="pager">
+  {% if page > 1 %}
+  <a href="/history?{{ page_args(page - 1, desde=desde, hasta=hasta, store=store, status=status, q=q) }}">« anterior</a>
+  {% endif %}
+  <span>página {{ page }} de {{ pages }}</span>
+  {% if page < pages %}
+  <a href="/history?{{ page_args(page + 1, desde=desde, hasta=hasta, store=store, status=status, q=q) }}">siguiente »</a>
+  {% endif %}
+</div>
+{% else %}
+<p class="empty">No hay pedidos en este rango con esos filtros.</p>
+{% endif %}
+{% endblock %}

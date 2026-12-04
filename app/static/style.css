@@ -137,3 +137,80 @@ table.items { width: 100%; border-collapse: collapse; font-size: .92rem; }
   .updated { margin-left: 0; }
   .dtotal { text-align: left; align-items: flex-start; }
 }
+
+/* nav de secciones */
+.nav { margin-left: auto; display: flex; gap: .9rem; }
+.nav a { color: var(--muted); font-size: .9rem; padding: .2rem 0; border-bottom: 2px solid transparent; }
+.nav a:hover { color: var(--text); }
+.nav a.on { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
+.top { flex-wrap: wrap; }
+
+/* histórico */
+.hfilter { margin-bottom: .4rem; }
+.hfilter label { display: flex; flex-direction: column; gap: .15rem; font-size: .75rem;
+                 color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.hfilter input[type=date] { background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 9px; padding: .4rem .5rem; font: inherit; }
+table.histo { width: 100%; border-collapse: collapse; background: var(--panel);
+              border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+              font-size: .9rem; }
+.histo th { text-align: left; color: var(--muted); font-size: .72rem; text-transform: uppercase;
+            letter-spacing: .06em; padding: .5rem .6rem; border-bottom: 1px solid var(--line);
+            background: var(--panel2); }
+.histo td { padding: .45rem .6rem; border-bottom: 1px solid #1d2634; vertical-align: middle; }
+.histo tr:last-child td { border-bottom: 0; }
+.histo tr:hover td { background: #1a2230; }
+.histo .num, .histo th.num { text-align: right; }
+.histo .badge { margin-left: 0; }
+.hlink { font-family: ui-monospace, monospace; font-size: .82rem; color: var(--text); }
+.hlink:hover { color: var(--accent); }
+.htitle a { color: #c3ccd9; }
+.htitle a:hover { color: var(--accent); }
+.miniext { font-size: .75rem; color: var(--accent2); margin-left: .25rem; }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+         margin-top: .7rem; color: var(--muted); font-size: .88rem; }
+.pager a { color: var(--accent); }
+.pager a:hover { text-decoration: underline; }
+
+/* estadísticas */
+.kpis { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+         padding: .9rem 1.1rem 1.1rem; margin-top: .9rem; }
+.panel h2 { margin-top: 0; }
+.cols2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: .9rem; }
+.cols2 .panel { margin-top: .9rem; }
+.brow { display: grid; grid-template-columns: 110px 1fr 200px; gap: .6rem; align-items: center;
+        padding: .22rem 0; }
+.blabel { color: #c3ccd9; font-size: .85rem; white-space: nowrap; overflow: hidden;
+          text-overflow: ellipsis; }
+.tname { font-weight: 600; }
+.bs { display: flex; flex-direction: column; gap: 2px; }
+.btrack { height: 10px; background: #0c1017; border: 1px solid #1d2634; border-radius: 6px;
+          overflow: hidden; }
+.bfill { height: 100%; border-radius: 5px; min-width: 0; transition: width .3s; }
+.b-amber { background: linear-gradient(90deg, #a8791f, var(--accent)); }
+.b-mint { background: linear-gradient(90deg, #1f7a5e, var(--accent2)); }
+.st-fill-confirmed { background: #4f8fd6; } .st-fill-preparing { background: #d4a72c; }
+.st-fill-shipped { background: #9a6fe8; } .st-fill-out_for_delivery { background: #2ea88a; }
+.st-fill-delivered { background: #3fae4c; } .st-fill-cancelled { background: #d6564e; }
+.st-fill-returned { background: #d9803f; }
+.bval { color: var(--muted); font-size: .8rem; text-align: right; white-space: nowrap;
+        overflow: hidden; text-overflow: ellipsis; }
+.key { display: inline-block; width: 12px; height: 8px; border-radius: 3px; vertical-align: baseline; }
+.hint { color: var(--muted); font-size: .8rem; }
+
+@media (max-width: 640px) {
+  .brow { grid-template-columns: 84px 1fr; }
+  .bval { grid-column: 2; text-align: left; }
+  .cols2 { grid-template-columns: 1fr; }
+  .nav { margin-left: 0; width: 100%; }
+  /* histórico como tarjetas en móvil */
+  table.histo, .histo tbody, .histo tr, .histo td { display: block; width: 100%; }
+  .histo thead { display: none; }
+  .histo tr { border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+              margin-bottom: .5rem; padding: .35rem .2rem; }
+  .histo td { border: 0; display: flex; justify-content: space-between; gap: 1rem; }
+  .histo td::before { content: attr(data-l); color: var(--muted); font-size: .72rem;
+                      text-transform: uppercase; letter-spacing: .05em; }
+  .histo .num, .histo td.num { text-align: right; }
+}

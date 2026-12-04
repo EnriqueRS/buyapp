@@ -1,10 +1,12 @@
 """Lógica de buyapp: ingest idempotente, upsert de pedidos, eventos y consultas."""
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 CANONICAL_STATUSES = (
     "confirmed", "preparing", "shipped", "out_for_delivery",
@@ -384,9 +386,21 @@ def process_message(conn, msg: dict) -> dict:
     return _result(mid, oid, action)
 
 
-def query_orders(conn, status=None, store=None, q=None, limit=300) -> list[dict]:
-    """Pedidos + item_count con el orden del SPEC: en curso primero por eta asc
-    (sin fecha al final), luego updated_at desc; terminados detrás."""
+def query_orders(conn, status=None, store=None, q=None, limit=None,
+                 date_from=None, date_to=None, page=None):
+    """Lista de pedidos + item_count + delivered_at (último evento delivered).
+
+    Dos modos:
+    - Normal (sin from/to/page): orden del SPEC de portada — activos por eta asc
+      (sin eta al final), luego updated_at desc; `limit` por defecto 300.
+    - Histórico (con page, from o to): placed_at DESC con nulos al final,
+      `limit` por defecto 50; devuelve además el total de filas.
+    El rango de fechas es inclusivo sobre la fecha de placed_at en Europe/Madrid.
+    Devuelve (filas, total|None).
+    """
+    paginated = page is not None or date_from is not None or date_to is not None
+    per = limit or (50 if paginated else 300)
+    per = max(1, min(per, 500))
     where, params = [], {}
     if status:
         where.append("o.status = %(status)s")
@@ -401,17 +415,165 @@ def query_orders(conn, status=None, store=None, q=None, limit=300) -> list[dict]
             "OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id "
             "AND oi.name ILIKE %(q)s))"
         )
-    params["limit"] = limit
+    if date_from:
+        where.append("((o.placed_at AT TIME ZONE %(tz)s)::date) >= %(dfrom)s")
+        params["dfrom"] = date_from
+    if date_to:
+        where.append("((o.placed_at AT TIME ZONE %(tz)s)::date) <= %(dto)s")
+        params["dto"] = date_to
+    params["tz"] = "Europe/Madrid"
+    wsql = ("WHERE " + " AND ".join(where) + " ") if where else ""
+
+    if paginated:
+        total = conn.execute(
+            f"SELECT count(*) AS c FROM orders o {wsql}", params,
+        ).fetchone()["c"]
+        page = max(1, page or 1)
+        offset = (page - 1) * per
+        rows = conn.execute(
+            "SELECT o.*, "
+            "(SELECT count(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count, "
+            "(SELECT max(e.occurred_at) FROM order_events e "
+            " WHERE e.order_id = o.id AND e.status = 'delivered') AS delivered_at "
+            f"FROM orders o {wsql}"
+            "ORDER BY o.placed_at DESC NULLS LAST, o.id DESC "
+            "LIMIT %(per)s OFFSET %(off)s",
+            {**params, "per": per, "off": offset},
+        ).fetchall()
+        return [dict(r) for r in rows], total
+
     rows = conn.execute(
         "SELECT o.*, "
-        "(SELECT count(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count "
-        "FROM orders o "
-        + ("WHERE " + " AND ".join(where) + " " if where else "")
-        + "ORDER BY (o.status = ANY(%(done)s)) ASC, o.eta_date NULLS LAST, "
-          "o.updated_at DESC LIMIT %(limit)s",
-        {**params, "done": list(set(CANONICAL_STATUSES) - set(ACTIVE_STATUSES))},
+        "(SELECT count(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count, "
+        "(SELECT max(e.occurred_at) FROM order_events e "
+        " WHERE e.order_id = o.id AND e.status = 'delivered') AS delivered_at "
+        f"FROM orders o {wsql}"
+        "ORDER BY (o.status = ANY(%(done)s)) ASC, o.eta_date NULLS LAST, "
+        "o.updated_at DESC LIMIT %(per)s",
+        {**params, "per": per,
+         "done": list(set(CANONICAL_STATUSES) - set(ACTIVE_STATUSES))},
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [dict(r) for r in rows], None
+
+
+# ---------- histórico / estadísticas ----------
+
+MADRID = ZoneInfo("Europe/Madrid")
+
+
+def add_months(d: dt.date, k: int) -> dt.date:
+    total = d.year * 12 + (d.month - 1) + k
+    y, m = divmod(total, 12)
+    return dt.date(y, m + 1, min(d.day, calendar.monthrange(y, m + 1)[1]))
+
+
+def default_period(months: int = 12):
+    """(desde, hasta) por defecto: los últimos `months` meses cerrados hoy."""
+    today = dt.datetime.now(MADRID).date()
+    first = today.replace(day=1)
+    return add_months(first, -(months - 1)), today
+
+
+def _period_filters(date_from, date_to, store):
+    f = parse_date(date_from) or default_period()[0]
+    t = parse_date(date_to) or default_period()[1]
+    if f > t:
+        f, t = t, f
+    if add_months(f, 36) < t:  # tope de 37 puntos mensuales
+        f = add_months(t, -36)
+    where = ["((o.placed_at AT TIME ZONE %(tz)s)::date) BETWEEN %(f)s AND %(t)s",
+             "o.placed_at IS NOT NULL"]
+    params = {"f": f, "t": t, "tz": "Europe/Madrid"}
+    if store:
+        where.append("o.store = %(store)s")
+        params["store"] = store.lower()
+    return f, t, " AND ".join(where), params
+
+
+def compute_stats(conn, date_from=None, date_to=None, store=None) -> dict:
+    """Agregados en SQL para /stats y /api/stats. Nunca 500 con periodo vacío."""
+    f, t, w, params = _period_filters(date_from, date_to, store)
+
+    totals = conn.execute(
+        "SELECT count(*) AS orders, "
+        "COALESCE(sum(o.total) FILTER (WHERE o.status <> 'cancelled'), 0) AS spend, "
+        "count(*) FILTER (WHERE o.total IS NOT NULL AND o.status <> 'cancelled') AS n_spend, "
+        "count(*) FILTER (WHERE o.status = 'delivered') AS delivered, "
+        "count(*) FILTER (WHERE o.status = 'cancelled') AS cancelled, "
+        "count(*) FILTER (WHERE o.status = 'returned') AS returned, "
+        "COALESCE(avg(EXTRACT(EPOCH FROM (e.fd - o.placed_at)) / 86400.0) "
+        "  FILTER (WHERE o.status = 'delivered' AND e.fd IS NOT NULL), 0) AS avg_days "
+        "FROM orders o LEFT JOIN ("
+        "  SELECT order_id, min(occurred_at) AS fd FROM order_events "
+        "  WHERE status = 'delivered' GROUP BY order_id) e ON e.order_id = o.id "
+        f"WHERE {w}", params,
+    ).fetchone()
+
+    n = totals["orders"]
+    spend = float(totals["spend"])
+    n_spend = totals["n_spend"]
+    by_status_rows = {r["status"]: r["count"] for r in conn.execute(
+        f"SELECT status, count(*) AS count FROM orders o WHERE {w} GROUP BY status",
+        params)}
+
+    by_month = [
+        {"month": r["month"], "orders": r["orders"], "spend": float(r["spend"])}
+        for r in conn.execute(
+            "WITH agg AS ("
+            "  SELECT date_trunc('month', (o.placed_at AT TIME ZONE %(tz)s))::date AS mo, "
+            "         count(*) AS orders, "
+            "         COALESCE(sum(o.total) FILTER (WHERE o.status <> 'cancelled'), 0) "
+            "           AS spend "
+            f"  FROM orders o WHERE {w} GROUP BY 1) "
+            "SELECT to_char(mm::date, 'YYYY-MM') AS month, "
+            "       COALESCE(a.orders, 0) AS orders, COALESCE(a.spend, 0) AS spend "
+            "FROM generate_series(date_trunc('month', %(f)s::date), "
+            "                     date_trunc('month', %(t)s::date), "
+            "                     interval '1 month') AS mm "
+            "LEFT JOIN agg a ON a.mo = mm::date "
+            "ORDER BY mm", params)
+    ]
+
+    by_store = []
+    for r in conn.execute(
+        "SELECT o.store, count(*) AS orders, "
+        "COALESCE(sum(o.total) FILTER (WHERE o.status <> 'cancelled'), 0) AS spend, "
+        "count(*) FILTER (WHERE o.total IS NOT NULL AND o.status <> 'cancelled') AS n "
+        f"FROM orders o WHERE {w} GROUP BY o.store ORDER BY spend DESC, o.store",
+        params):
+        st_spend = float(r["spend"])
+        by_store.append({"store": r["store"], "orders": r["orders"],
+                         "spend": round(st_spend, 2),
+                         "avg_ticket": round(st_spend / r["n"], 2) if r["n"] else 0.0})
+
+    top_items = [
+        {"name": r["name"], "units": int(r["units"]), "spend": round(float(r["spend"]), 2)}
+        for r in conn.execute(
+            "SELECT i.name, sum(i.quantity) AS units, "
+            "COALESCE(sum(CASE WHEN o.status <> 'cancelled' AND i.unit_price IS NOT NULL "
+            "                  THEN i.quantity * i.unit_price ELSE 0 END), 0) AS spend "
+            "FROM order_items i JOIN orders o ON o.id = i.order_id "
+            f"WHERE {w} GROUP BY i.name "
+            "ORDER BY units DESC, spend DESC LIMIT 5", params)
+    ]
+
+    return {
+        "period": {"from": f.isoformat(), "to": t.isoformat()},
+        "totals": {
+            "orders": n,
+            "spend": round(spend, 2),
+            "avg_ticket": round(spend / n_spend, 2) if n_spend else 0.0,
+            "delivered": totals["delivered"],
+            "avg_delivery_days": round(float(totals["avg_days"]), 1),
+            "cancel_rate": round(totals["cancelled"] / n, 4) if n else 0.0,
+            "return_rate": round(totals["returned"] / n, 4) if n else 0.0,
+        },
+        "by_month": by_month,
+        "by_store": by_store,
+        "by_status": [{"status": s, "count": by_status_rows.get(s, 0)}
+                      for s in CANONICAL_STATUSES],
+        "top_items": top_items,
+    }
 
 
 def get_order_full(conn, oid: int) -> dict | None:

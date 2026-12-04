@@ -35,10 +35,10 @@ aportar **uno o varios** artículos.
 | `order_ref` | string ≤100 | **sí** | Número de pedido tal como lo da la tienda. Sin prefijos inventados. |
 | `status` | string | no | Solo uno de: `confirmed`, `preparing`, `shipped`, `out_for_delivery`, `delivered`, `cancelled`, `returned`. Si hay duda, **omitir** (ver §5). |
 | `subject` | string ≤300 | no | Asunto tal cual; solo para depurar/rechazos. No se muestra en la UI. |
-| `received_at` | ISO 8601 | recomendado | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§6). |
+| `received_at` | ISO 8601 | **sí** | Fecha del correo (no la de ejecución). Es la que manda para decidir si un estado es más nuevo (§6). Sin ella la app rechaza el mensaje: un `status` sin fecha podría retroceder un pedido. |
 | `placed_at` | ISO 8601 | no | Fecha del pedido. |
 | `eta_date` | `YYYY-MM-DD` | no | Entrega estimada. |
-| `total` | número | no | Punto decimal, sin símbolo ni separador de miles: `59.90`. Si el correo trae `59,90`, convertir. |
+| `total` | número | no | Punto decimal, sin símbolo ni separador de miles: `59.90`. Si el correo trae `59,90`, convertir. La app rechaza los importes ambiguos (`1,234` no se sabe si son mil doscientos o uno y pico): mandarlo ya resuelto. |
 | `currency` | string(3) | no | ISO 4217. Por defecto `EUR` si se omite. |
 | `carrier` | string ≤100 | no | Transportista legible (`SEUR`, `Correos`, `MRW`, `Amazon Logistics`). |
 | `tracking_number` | string ≤100 | no | |
@@ -95,8 +95,10 @@ Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery
 `cancelled` y `returned` son terminales.
 
 - La app no retrocede un pedido por un correo más antiguo que el último evento conocido
-  (comparando `received_at`). Aun así, la rutina debe enviar `received_at` real siempre:
-  sin esa fecha la app no puede ordenar nada.
+  (comparando `received_at`). `received_at` es obligatorio: sin él la app rechaza el mensaje,
+  porque no puede saber si el estado es nuevo o viejo.
+- Desde `delivered`, `cancelled` o `returned` solo se acepta avanzar a un estado posterior
+  (`returned`); el resto de estados no bajan aunque el correo tenga fecha futura.
 - Es correcto y esperado reenviar el mismo correo varias veces si la rutina repite una
   ejecución: la idempotencia es por `message_id`.
 - Nunca inventar un estado intermedio para "forzar" el avance. Peor un pedido quieto que
@@ -115,7 +117,7 @@ Orden del flujo: `confirmed` → `preparing` → `shipped` → `out_for_delivery
 | `created` / `updated` | nada; cuenta el mensaje como procesado |
 | `unchanged` | nada; el correo no aportaba nada nuevo |
 | `skipped` | ya estaba procesado (`message_id` repetido); reintento correcto |
-| `rejected` | **no reintentar**. Guardar `message_id` + `reason` para diagnóstico; es el aviso de que el parser o la regla de validación no encaja con ese correo. |
+| `rejected` | **no reintentar**. Guardar `message_id` + `reason` para diagnóstico; es el aviso de que el parser o la regla de validación no encaja con ese correo. `falta received_at` o `campo demasiado largo` apuntan al parser, no a la app. |
 
 Marcar un correo como procesado solo cuando su resultado llegue en la respuesta. Un mensaje
 sin respuesta (timeout) se puede reenviar: la idempotencia lo protege.

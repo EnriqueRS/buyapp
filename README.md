@@ -44,6 +44,18 @@ curl -s -X POST localhost:8510/api/ingest \
 
 - `GET /health` → `{"status":"ok"}` (comprueba BD)
 - `GET /api/orders?status=&store=&q=` · `GET /api/orders/{id}` (públicos, red local)
+  - `GET /api/orders` gana `from`/`to` (`YYYY-MM-DD`, inclusivos sobre `placed_at` en
+    Europe/Madrid) y `page` (con `limit`, por defecto 50/página). En modo paginado
+    ordena `placed_at DESC NULLS LAST` y añade `total`, `page` y `pages` a la respuesta.
+    Sin esos parámetros el comportamiento no cambia.
+- `GET /api/stats?from=&to=&store=` — periodo por defecto últimos 12 meses cerrados a
+  hoy (tope 36 meses). Criterios: `spend` excluye `cancelled` y solo suma `total` no
+  nulos; `avg_ticket = gasto / nº de pedidos no cancelados con total` (elección: el
+  texto del SPEC dividiría por todos los del periodo; así el ticket es coherente con el
+  gasto mostrado); `cancel_rate`/`return_rate` son fracciones 0–1; `avg_delivery_days` =
+  media de días entre `placed_at` y el **primer** evento `delivered`; `top_items` es top 5
+  por unidades (su `spend` excluye cancelados; las unidades cuentan todos).
+  Pedidos sin `placed_at` quedan fuera de las sumas del periodo.
 - `PATCH /api/orders/{id}` (bearer) — body: `{"status"?, "eta_date"?, "notes"?, "tracking_number"?, "tracking_url"?, "carrier"?, "note"?}` (`note` alimenta el evento manual)
 - `POST /orders/{id}/status` — formulario del detalle; reutiliza la lógica del PATCH en el servidor sin exponer el token en la página.
 

@@ -19,9 +19,9 @@ MID_FIX = MID_PREFIX + "fix-b1"
 def client():
     with TestClient(app) as c:
         yield c
-    # limpieza: solo datos de esta ejecución de tests
+    # limpieza: solo datos de esta ejecución de tests (incluye sufijos -pg, -mt…)
     with psycopg.connect(conninfo_from_env()) as conn:
-        conn.execute("DELETE FROM orders WHERE store = %s", (TEST_STORE,))
+        conn.execute("DELETE FROM orders WHERE store LIKE %s", (TEST_STORE + "%",))
         conn.execute("DELETE FROM processed_messages WHERE message_id LIKE %s",
                      (MID_PREFIX + "%",))
         conn.commit()
