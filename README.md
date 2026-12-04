@@ -78,6 +78,32 @@ curl -s -X POST localhost:8510/api/ingest \
   `"error interno"` genérico y se registran en el log del contenedor.
 - Consciente del SPEC: `GET` sin auth en red local (M1 de la auditoría no aplicable).
 
+## Rutina de correo (`scripts/mail_routine.py`)
+
+Lee INBOX con `himalaya` (cuentas `gmail` y `gmail-work`) y envía a `POST /api/ingest`
+solo lo que pasa el filtro del CONTRACT v2 (§5). Corre en el host con `python3`
+(3.12+, solo stdlib); el token se lee del entorno (`INGEST_TOKEN`), nunca del código.
+
+```bash
+python3 scripts/mail_routine.py --dry-run --account gmail --limit 20   # sin enviar
+INGEST_TOKEN=*** python3 scripts/mail_routine.py --budget 300              # real
+```
+
+- Flags: `--account` (repetible), `--dry-run` (imprime lo que enviaría; no avanza el
+  cursor ni toca la BD), `--limit` (máx. correos leídos, por defecto 200), `--budget`
+  (segundos por ejecución), `--window-days`, `--fresh` (ignora cursor), `--state`
+  (por defecto `~/.local/state/buyapp/routine_state.json`).
+- Cursor: último id IMAP procesado por cuenta; sin cursor, ventana de 7 días. Solo
+  INBOX. Idempotencia por `message_id` (cabecera tal cual; SHA-256 si >100): reenviar
+  da `skipped`.
+- Reglas duras: un mensaje por correo (dos refs válidas → sufijos `#1/#2`; tres o más
+  se descarta como resumen); `order_ref` con dígitos y corroborado (junto a
+  «pedido/order» o repetido en el correo), patrón fijo solo para Amazon
+  (`\d{3}-\d{7}-\d{7}`); descartes de marketing, opiniones, cuenta, facturas y avisos
+  de transporte sin tienda; `items`/`eta`/`carrier`/`tracking` best-effort: si no
+  salen claros, se omiten (nunca inventar). Resumen final: leídos, candidatos,
+  acciones y descartes con motivo.
+
 ## Tests
 
 Usan la **base real** de `buyapp` (el SPEC lo permite) con una tienda desechable

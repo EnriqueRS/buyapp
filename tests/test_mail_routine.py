@@ -1,0 +1,285 @@
+"""Tests del parser de la rutina de correo (scripts/mail_routine.py).
+Solo capa pura + dry-run con monkeypatch: nunca red, nunca himalaya real,
+nunca la BD."""
+from scripts import mail_routine as mr
+
+
+def mail(subject, frm, mid, date, body=None, html=None, auth=None):
+    hdrs = [f"Message-ID: {mid}", f"From: {frm}", "To: QUIQUE <u@example.org>",
+            f"Subject: {subject}", f"Date: {date}", "MIME-Version: 1.0"]
+    if auth:
+        hdrs.append(f"Authentication-Results: mx.example.org; {auth}")
+    if html is not None:
+        hdrs.append('Content-Type: text/html; charset="utf-8"')
+        raw = "\r\n".join(hdrs) + "\r\n\r\n" + html
+    else:
+        hdrs.append('Content-Type: text/plain; charset="utf-8"')
+        raw = "\r\n".join(hdrs) + "\r\n\r\n" + (body or "")
+    return raw.encode()
+
+
+AMZ_OK = mail(
+    "Tu pedido 402-1234567-1234567 ha sido enviado",
+    "Amazon <envios@amazon.es>", "<abc-123@email.amazon.com>",
+    "Thu, 03 Dec 2026 10:15:00 +0100",
+    body="Hola Cliente,\nTu pedido 402-1234567-1234567 ha sido enviado.\n"
+         "1 x Auriculares Bluetooth SoundCore\n"
+         "Total: 59,90 €\nTransportista: Amazon Logistics\n"
+         "Número de seguimiento: TBA123456789123\n"
+         "https://www.amazon.es/gp/track?orderID=402-1234567-1234567")
+
+
+def test_amazon_basico():
+    msgs, drop = mr.build_messages(AMZ_OK)
+    assert drop is None and len(msgs) == 1
+    m = msgs[0]
+    assert m["store"] == "amazon"
+    assert m["order_ref"] == "402-1234567-1234567"
+    assert m["status"] == "shipped"
+    assert m["message_id"] == "<abc-123@email.amazon.com>"   # tal cual
+    assert m["sender"] == "Amazon <envios@amazon.es>"
+    assert m["total"] == 59.9
+    assert m["received_at"].startswith("2026-12-03")
+    assert m["tracking_number"] == "TBA123456789123"
+    assert m["carrier"] == "Amazon Logistics"
+    assert any(i["name"] == "Auriculares Bluetooth SoundCore" for i in m["items"])
+    assert "example.org" not in m["message_id"]              # sin correo del usuario
+
+
+def test_amazon_css_no_genera_refs_basura():
+    # el bug del prototipo: prefers-color-scheme y "notificaremos" como refs
+    html = ("<html><head><style>@media (prefers-color-scheme: dark)"
+            "{body{color:#fff}}</style></head><body>"
+            "<p>No te notificaremos cuando llegue.</p>"
+            "<p>Tu pedido 402-9876543-2109876 ha sido enviado</p>"
+            "<p>Pedido 402-9876543-2109876: 1 x Cable HDMI 2 m</p>"
+            "</body></html>")
+    raw = mail("Tu pedido ha sido enviado", "Amazon <shipment@amazon.es>",
+               "<css-1@amazon.es>", "Fri, 04 Dec 2026 09:00:00 +0100", html=html)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    assert [m["order_ref"] for m in msgs] == ["402-9876543-2109876"]
+    assert "ers-color-scheme" not in str(msgs)
+    assert "tificaremos" not in str(msgs)
+
+
+def test_dos_pedidos_sufijo_determinista():
+    body = ("Confirmación de tus 2 pedidos:\n"
+            "Pedido 402-1111111-1111111 enviado\n"
+            "Pedido 402-2222222-2222222 confirmado\n")
+    raw = mail("Tus pedidos", "Amazon <cs-reply@amazon.co.uk>",
+               "<two-1@amazon.co.uk>", "Fri, 04 Dec 2026 08:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None and len(msgs) == 2
+    ids = [m["message_id"] for m in msgs]
+    assert ids == ["<two-1@amazon.co.uk>#1", "<two-1@amazon.co.uk>#2"]
+    assert {m["order_ref"] for m in msgs} == {"402-1111111-1111111",
+                                              "402-2222222-2222222"}
+    # determinista: mismo input → mismo output
+    msgs2, _ = mr.build_messages(raw)
+    assert msgs2 == msgs
+
+
+def test_digest_multipedido_se_descarta():
+    body = "\n".join(f"Pedido 402-{i:07d}-{i:07d} entregado" for i in range(1, 5))
+    raw = mail("Resumen de tus pedidos", "Amazon <auto-confirm@amazon.es>",
+               "<dig-1@amazon.es>", "Fri, 04 Dec 2026 08:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert msgs == [] and drop == "digest"
+
+
+def test_shein_corroboracion_y_envio():
+    body = ("¡Tu pedido va en camino!\nReferencia de pedido SHEIN2026120400789\n"
+            "SHEIN2026120400789: 3 artículos\nEntrega estimada: 8-12")
+    raw = mail("Tu pedido va en camino", "SHEIN <order@mail.shein.com>",
+               "<sh-1@shein.com>", "Thu, 03 Dec 2026 18:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    assert msgs[0]["store"] == "shein"
+    assert msgs[0]["order_ref"] == "SHEIN2026120400789"
+    assert msgs[0]["status"] == "shipped"
+    assert msgs[0]["eta_date"] == "2026-12-08"
+
+
+def test_aliexpress_ref_digital_y_fecha_texto():
+    body = ("Hemos recibido tu pedido\nNº de pedido: 810293847566\n"
+            "Entrega estimada: 12 de diciembre\nTotal: 1.234,56 €")
+    raw = mail("Pedido confirmado", "AliExpress <transaction@notice.aliexpress.com>",
+               "<ali-1@aliexpress.com>", "Mon, 30 Nov 2026 09:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    m = msgs[0]
+    assert m["order_ref"] == "810293847566" and m["status"] == "confirmed"
+    assert m["total"] == 1234.56
+    assert m["eta_date"] == "2026-12-12"
+
+
+def test_tienda_nueva_usa_dominio_raiz():
+    body = ("Gracias por tu pedido. Pedido GC99887766 en preparación.\n"
+            "GC99887766 - total 45,00 €\n1 x Lámpara de escritorio LED")
+    raw = mail("Confirmación de pedido GC99887766",
+               "GrandCity <pedidos@grandcity.es>", "<gc-1@grandcity.es>",
+               "Wed, 02 Dec 2026 12:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    assert msgs[0]["store"] == "grandcity"
+    assert msgs[0]["order_ref"] == "GC99887766"
+    assert msgs[0]["status"] == "preparing"
+
+
+def test_descartes_obligatorios():
+    cases = {
+        "marketing": mail("¡Rebajas 70% solo hoy en SHEIN!", "SHEIN <deals@shein.com>",
+                          "<mk-1@shein.com>", "Fri, 04 Dec 2026 08:00:00 +0100",
+                          body="Ofertas para ti, basado en tus compras"),
+        "review": mail("Valora tu compra 402-1234567-1234567",
+                       "Amazon <reviews@amazon.es>", "<rv-1@amazon.es>",
+                       "Fri, 04 Dec 2026 08:00:00 +0100",
+                       body="¿Qué te ha parecido tu pedido 402-1234567-1234567?"),
+        "account_notice": mail("Confirma tu nueva contraseña", "Amazon <no-reply@amazon.es>",
+                               "<ac-1@amazon.es>", "Fri, 04 Dec 2026 08:00:00 +0100",
+                               body="Inicia sesión para verificar tu identidad"),
+        "carrier_notice": mail("Tu paquete GLS en reparto hoy",
+                               "GLS <tracking@gls-spain.es>", "<gls-1@gls.es>",
+                               "Fri, 04 Dec 2026 08:00:00 +0100",
+                               body="Envío 2026120412345 en reparto hoy"),
+        "spf_dkim_fail": mail("Tu pedido 402-1234567-1234567 enviado",
+                              "Amazon <phish@amazon.es>", "<spf-1@amazon.es>",
+                              "Fri, 04 Dec 2026 08:00:00 +0100",
+                              body="Pedido 402-1234567-1234567", auth="spf=fail"),
+        "not_a_store": mail("Reenvío de tu pedido", "Cliente <cliente@example.org>",
+                            "<u-1@example.org>", "Fri, 04 Dec 2026 08:00:00 +0100",
+                            body="tu pedido 402-1234567-1234567"),
+        "no_order_ref": mail("Tu pedido va en camino", "SHEIN <order@mail.shein.com>",
+                             "<nr-1@shein.com>", "Fri, 04 Dec 2026 08:00:00 +0100",
+                             body="Consulta el estado desde tu cuenta"),
+    }
+    for want, raw in cases.items():
+        msgs, drop = mr.build_messages(raw)
+        assert msgs == [] and drop == want, f"{want}: got {drop}"
+
+
+def test_temu_entregado():
+    body = ("Pedido TM20261201987654 entregado\n"
+            "2 x Calcetines deportivos\nTotal: 15,98 €\n"
+            "https://www.temu.com/order-tracking?id=TM20261201987654")
+    raw = mail("Tu pedido ha sido entregado",
+               "Temu <order-noreply@temu.com>", "<tm-1@temu.com>",
+               "Sat, 05 Dec 2026 20:00:00 +0100", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    m = msgs[0]
+    assert m["store"] == "temu" and m["status"] == "delivered"
+    assert m["order_ref"] == "TM20261201987654"
+    assert m["tracking_url"].startswith("https://")
+    assert m["total"] == 15.98
+
+
+def test_message_id_largo_sha256():
+    long_mid = "<" + "x" * 150 + "@amazon.es>"
+    raw = mail("Tu pedido 402-1234567-1234567", "Amazon <cs@amazon.es>",
+               long_mid, "Fri, 04 Dec 2026 08:00:00 +0100",
+               body="Pedido 402-1234567-1234567 confirmado")
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    import hashlib
+    assert msgs[0]["message_id"] == hashlib.sha256(long_mid.encode()).hexdigest()
+    assert len(msgs[0]["message_id"]) == 64
+
+
+def test_clean_ref_rechaza_basura():
+    for bad in ["ers-color-scheme", "tificaremos", "Consulta", "2026-12-04",
+                "http:", "a", "12-3", "prefers", "dark", "ab1"]:
+        assert mr.clean_ref(bad) == "", bad
+    for good in ["810293847566", "SHEIN2026120400789", "GC99887766",
+                 "402-1234567-1234567", "LP9988776655CN"]:
+        assert mr.clean_ref(good) == good, good
+
+
+def test_norm_amount():
+    assert mr.norm_amount("59,90") == 59.9
+    assert mr.norm_amount("1.234,56") == 1234.56
+    assert mr.norm_amount("1,234") is None          # ambiguo: no lo mandes
+    assert mr.norm_amount("0") is None               # 0 no es un total real
+    assert mr.norm_amount("150000000") is None       # tope numeric(10,2)
+    assert mr.norm_amount("12,000.50") == 12000.5
+    assert mr.norm_amount("59.90 €") == 59.9
+
+
+def test_items_no_inventar():
+    # sin líneas de artículo → sin items
+    raw = mail("Tu pedido 402-1234567-1234567 ha sido enviado",
+               "Amazon <cs@amazon.es>", "<n1@amazon.es>",
+               "Fri, 04 Dec 2026 08:00:00 +0100",
+               body="Pedido 402-1234567-1234567 enviado. Total: 20,00 €")
+    msgs, _ = mr.build_messages(raw)
+    assert "items" not in msgs[0]
+    # con precios en la misma línea
+    raw2 = mail("Pedido 301-2222222-3333333 confirmado", "Amazon <cs@amazon.es>",
+                "<n2@amazon.es>", "Fri, 04 Dec 2026 08:00:00 +0100",
+                body="Pedido 301-2222222-3333333\n2 x Teclado mecánico K220 - 24,99 €\n"
+                     "1 x Ratón inalámbrico M185 - 9,99 €\nTotal: 59,97 €")
+    msgs2, _ = mr.build_messages(raw2)
+    its = {i["name"]: i for i in msgs2[0]["items"]}
+    assert its["Teclado mecánico K220"]["quantity"] == 2
+    assert its["Teclado mecánico K220"]["unit_price"] == 24.99
+    assert its["Ratón inalámbrico M185"]["unit_price"] == 9.99
+
+
+def test_sheinnotice_mapea_a_shein():
+    # caso real visto en el buzón: SHEIN envía desde sheinnotice.com
+    body = "Número de pedido: GSO9ZZ0000ZZZ01\nTu pedido ha sido enviado"
+    raw = mail("Tu pedido SHEIN ha sido enviado", "SHEIN <noreply@sheinnotice.com>",
+               "<sn-1@sheinnotice.com>", "Mon, 30 Nov 2026 21:07:32 -0800", body=body)
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    assert msgs[0]["store"] == "shein"
+    assert msgs[0]["order_ref"] == "GSO9ZZ0000ZZZ01"
+    assert msgs[0]["status"] == "shipped"
+
+
+def test_amazon_items_desde_asunto_real():
+    raw = mail('Entregado: “Modelo90 Percha para pared de metal”',
+               "Amazon <confirmar-envio@amazon.es>", "<am-q@amazon.es>",
+               "Fri, 04 Dec 2026 09:00:00 +0100",
+               body="Tu pedido 305-9876543-1234567 ha sido entregado")
+    msgs, drop = mr.build_messages(raw)
+    assert drop is None
+    assert msgs[0]["status"] == "delivered"
+    assert msgs[0]["items"] and "Modelo90 Percha" in msgs[0]["items"][0]["name"]
+    assert msgs[0]["items"][0]["quantity"] == 1
+
+
+def test_ecoscooting_descartado_y_amazon_rescatado():
+    # caso real: ecoscooting con su shipment-id de 18 dígitos → fuera
+    raw = mail("¡En camino! Tu pedido está en tránsito - 296400000000000000",
+               "Ecoscooting <noreply@service.ecoscooting.com>",
+               "<eco-1@ecoscooting.com>", "Fri, 04 Dec 2026 08:00:00 +0100",
+               body="Envío 296400000000000000 en tránsito. Sigue tu paquete en "
+                    "https://tracking.ecoscooting.com/296400000000000000")
+    msgs, drop = mr.build_messages(raw)
+    assert msgs == [] and drop == "carrier_notice"
+    # un aviso de GLS que SÍ trae el pedido de Amazon identificable: entra
+    raw2 = mail("Tu paquete está en reparto", "GLS <tracking@gls-spain.es>",
+                "<gls-2@gls.es>", "Fri, 04 Dec 2026 10:00:00 +0100",
+                body="Entrega hoy para tu pedido Amazon 402-5555555-5555555. "
+                     "Número de seguimiento: GS123456789ES")
+    msgs2, drop2 = mr.build_messages(raw2)
+    assert drop2 is None and msgs2[0]["store"] == "amazon"
+    assert msgs2[0]["order_ref"] == "402-5555555-5555555"
+    assert msgs2[0]["status"] == "out_for_delivery"
+
+
+def test_dry_run_sin_red(monkeypatch, capsys, tmp_path):
+    raws = {"1": AMZ_OK}
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [1, 2, 3])
+    monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
+    monkeypatch.setattr(mr.urllib.request, "urlopen",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("red!")))
+    rc = mr.main(["--dry-run", "--account", "gmail",
+                  "--state", str(tmp_path / "st.json")])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "402-1234567-1234567" in out
+    assert "leídos=3" in out
+    assert not (tmp_path / "st.json").exists()   # dry-run no avanza cursor

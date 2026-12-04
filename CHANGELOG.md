@@ -5,6 +5,15 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `scripts/mail_routine.py`: rutina de correo (host, stdlib puro) — lee INBOX con
+  himalaya (gmail, gmail-work), aplica el filtro CONTRACT v2 (dominios de tienda,
+  transaccional, ref corroborada), extrae estado/total/eta/carrier/tracking e
+  items best-effort, construye `message_id` (cabecera o SHA-256; `#1/#2` con dos
+  refs; 3+ → descarte por resumen) y envía lotes de 50 con cursor por cuenta.
+  Flags `--dry-run/--account/--limit/--budget/--window-days/--fresh/--state`.
+  Escala con evidencias reales: `sheinnotice.com→shein`, transportistas
+  (gls/ecoscooting/glovo/…) descartados salvo pedido Amazon identificable, y
+  artículos de Amazon tomados del asunto entrecomillado.
 - Trazabilidad del correo en el detalle del pedido: campo opcional `sender`
   (≤320, solo visualización) en ingest y `processed_messages` (columna nueva
   con `ADD COLUMN IF NOT EXISTS`), y sección "Correo de origen (N)" en
