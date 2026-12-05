@@ -102,6 +102,17 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   común (p. ej. un número corto) podía paginar sin límite; `_search_related_envelopes`
   corta en `max_pages` (10) páginas por campo y devuelve todo lo encontrado
   hasta ahí, sin perder nada.
+- Ruido de cola por pedidos ya completos (N18c): el aviso de envío no trae
+  importe por diseño, y la rutina encolaba `faltan_datos` sin mirar el estado
+  del pedido en la app, llenando la cola de entradas que Doveworker no necesitaba
+  resolver. Ahora, antes de encolar (`falta_importe`/`falta_articulos`/
+  `faltan_datos`) se consulta el pedido en solo lectura (`GET /api/orders/{oid}`
+  si hay id, si no `GET /api/orders?store=&q=`, sin token) y se encola solo si
+  de verdad le falta importe o artículos; si la consulta falla se encola igual
+  (fail-safe). Al empezar cada run se revisan las entradas ya en cola y las de
+  pedidos completos salen contadas como `resueltas=` (sin LLM). Una consulta por
+  pedido y run (cache por `store`+`order_ref`); la capa pura sigue testeable por
+  inyección (sin dependencia de red nueva).
 - Extracción de referencia de pedido (N17b, extensión de N17, Security, medio):
   el filtro de fechas rechazaba solo la barra; una fecha con guiones
   (`12-05-2026`, `2026-05-12`, `1-2-2026`, `12-05-26`) seguía colándose como

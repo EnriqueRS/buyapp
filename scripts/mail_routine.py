@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,11 @@ from pathlib import Path
 import math
 
 API = os.environ.get("BUYAPP_API", "http://127.0.0.1:8510/api/ingest")
+# base de la app para consultas de solo lectura de pedidos (N18c); derivada del
+# ingest salvo que se fije BUYAPP_API_BASE.
+ORDERS_BASE = os.environ.get(
+    "BUYAPP_API_BASE",
+    API.rsplit("/api/ingest", 1)[0] if API.endswith("/api/ingest") else API.rstrip("/"))
 BATCH = 50
 TIMEOUT = 30
 STATE_DEFAULT = Path.home() / ".local/state/buyapp/routine_state.json"
@@ -1402,6 +1408,77 @@ def post_batch(token, msgs):
     return None, "network_fail"
 
 
+# ------------------------------------------- completitud del pedido (N18c)
+# Antes de encolar una entrada de hueco (falta_importe/falta_articulos/
+# faltan_datos) se consulta la app en solo lectura para ver si el pedido ya
+# tiene importe y artículos; si está completo no se encola (evita ruido). Si la
+# consulta falla se encola igual (fail-safe: mejor una entrada de más que un
+# pedido sin completar).
+
+def _order_has_all(o):
+    """True si el pedido tiene importe Y artículos (completo)."""
+    if not isinstance(o, dict) or o.get("total") is None:
+        return False
+    items = o.get("items")
+    if isinstance(items, list):
+        return bool(items)
+    ic = o.get("item_count")
+    return ic is not None and int(ic) > 0
+
+
+def _fetch_order_complete(base, store, order_ref, oid=None):
+    """True = el pedido ya tiene importe y artículos; False = le falta algo o no
+    existe; None = la consulta falló (fail-safe: encolar igual). Solo lectura:
+    GET /api/orders/{oid} si hay id, si no GET /api/orders?store=&q= (sin token).
+    """
+    try:
+        if oid is not None:
+            with urllib.request.urlopen(f"{base}/api/orders/{int(oid)}",
+                                        timeout=TIMEOUT) as r:
+                return _order_has_all(json.loads(r.read().decode()))
+        s = urllib.parse.quote(str(store))
+        q = urllib.parse.quote(str(order_ref))
+        with urllib.request.urlopen(f"{base}/api/orders?store={s}&q={q}",
+                                    timeout=TIMEOUT) as r:
+            data = json.loads(r.read().decode())
+        orders = data.get("orders") if isinstance(data, dict) else None
+        if not isinstance(orders, list):
+            return None
+        for o in orders:
+            if isinstance(o, dict) and str(o.get("external_ref") or "") == order_ref:
+                return _order_has_all(o)
+        return False
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except Exception:
+        return None
+
+
+def _resolve_completed(entries, check):
+    """(resueltas, restantes) — N18c: al empezar el run, quita las entradas de
+    hueco (falta_importe/falta_articulos/faltan_datos) cuyo pedido ya tiene
+    importe y artículos. Nada de LLM; si la consulta falla o el pedido sigue
+    incompleto, la entrada se queda tal cual. Solo quita (no postea)."""
+    resolved, rest = [], []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("message_id"):
+            rest.append(e)
+            continue
+        if e.get("reason") not in ("falta_importe", "falta_articulos",
+                                   "faltan_datos"):
+            rest.append(e)
+            continue
+        store, ref = e.get("store"), e.get("order_ref")
+        if not store or not ref:
+            rest.append(e)
+            continue
+        if check(store, ref) is True:
+            resolved.append(e["message_id"])
+        else:
+            rest.append(e)
+    return resolved, rest
+
+
 def _post_check(res, mid):
     """(ok, action, motivo) — N13: el servidor confirma por mensaje.
 
@@ -1419,7 +1496,11 @@ def _post_check(res, mid):
     return False, "?", "respuesta del servidor sin resultado para el mensaje"
 
 
-def run(account, folder, args, state, token, summary, qentries=None):
+def run(account, folder, args, state, token, summary, qentries=None,
+        check=None):
+    """check (N18c): callable (store, order_ref, oid=None) -> True/False/None;
+    True = pedido ya completo (no encolar). None/ausente = sin comprobación
+    (fail-safe: se encola como siempre)."""
     acc = state["accounts"].setdefault(account, {})
     cursor = acc.get("last_uid")
     if cursor is None or args.fresh:
@@ -1455,6 +1536,13 @@ def run(account, folder, args, state, token, summary, qentries=None):
             # → no se postea todavía; el LLM (Doveworker) propone esos campos
             reason = defer_reason(m) if qentries is not None else None
             if reason:
+                # N18c: no encolar una confirmación redundante si el pedido ya
+                # tiene importe y artículos. None (consulta fallida) → se
+                # encola igual (fail-safe).
+                if qentries is not None and check is not None and \
+                        check(m.get("store"), m.get("order_ref")) is True:
+                    summary["completos"] = summary.get("completos", 0) + 1
+                    continue
                 # N13: 'motivos' guarda por qué cada descarte del tope no se
                 # pudo confirmar por el servidor
                 cap = summary.setdefault(
@@ -1473,8 +1561,14 @@ def run(account, folder, args, state, token, summary, qentries=None):
                 # --dry-run (qentries None) no encola ni lanza búsquedas.
                 if qentries is not None and (m.get("total") is None
                                              or not m.get("items")):
-                    _enqueue_faltan_datos(qentries, m, account, folder, since,
-                                          raw, eid, token, summary)
+                    # N18c: no encolar si el pedido ya está completo (el aviso
+                    # se postea igual, con su status/tracking). None → encolar.
+                    if check is not None and \
+                            check(m.get("store"), m.get("order_ref")) is True:
+                        summary["completos"] = summary.get("completos", 0) + 1
+                    else:
+                        _enqueue_faltan_datos(qentries, m, account, folder,
+                                              since, raw, eid, token, summary)
         new_max = max(new_max, eid)
         if args.dry_run:
             for m in pending:
@@ -1663,8 +1757,20 @@ def main(argv=None):
     state = load_state(args.state)
     summary = {"read": 0, "candidates": 0, "actions": {}, "post_fail": False,
                "budget_stop": False, "reject_detail": [], "seen_restore_fail": 0,
-               "rejects": Counter(), "deferred": Counter(), "t0": time.time()}
+               "rejects": Counter(), "deferred": Counter(), "t0": time.time(),
+               "completos": 0}
     defer_on = not args.dry_run and not args.no_defer
+    # N18c: cache de completitud por (store, ref) — una consulta a la app por
+    # pedido y run (no se repite).
+    _complete_cache = {}
+
+    def check_complete(store, order_ref, oid=None):
+        key = (store, order_ref)
+        if key not in _complete_cache:
+            _complete_cache[key] = _fetch_order_complete(
+                ORDERS_BASE, store, order_ref, oid)
+        return _complete_cache[key]
+
     # N8: el timeout corre automático al inicio de cada run (nunca en
     # dry-run): entradas >6 h se postean tal cual; las que fallan el post y
     # superan 24 h cuentan como 'perdidas' (rc≠0), no se borran en silencio.
@@ -1674,6 +1780,13 @@ def main(argv=None):
     reeval_blocked = 0
     if not args.dry_run:
         q0 = load_pending(args.pending)
+        # N18c: al empezar el run, quita las entradas de pedidos que ya están
+        # completos (nada de LLM); si la consulta falla o sigue incompleto, la
+        # entrada se queda.
+        resolved, q0 = _resolve_completed(q0, check_complete)
+        if resolved:
+            print(f"resueltas={len(resolved)} " + " ".join(resolved))
+            save_pending(args.pending, q0)
         t_posted, t_failed, t_lost, t_blocked, qentries = _timeout_pass(
             q0, time.time(), lambda ms: post_batch(token, ms))
         # N11: reevalúa el motivo al cargar la cola — las entradas que ya no
@@ -1698,7 +1811,7 @@ def main(argv=None):
         reeval_blocked = len(r_blocked)
     for acct in args.account or DEFAULT_ACCOUNTS:
         run(acct, args.folder, args, state, token, summary,
-            qentries if defer_on else None)
+            qentries if defer_on else None, check=check_complete)
     if defer_on and qentries is not None:
         save_pending(args.pending, qentries)
     if not args.dry_run:
@@ -1719,6 +1832,8 @@ def main(argv=None):
     if summary["deferred"]:
         print("en-cola: " + ", ".join(
             f"{k}×{v}" for k, v in sorted(summary["deferred"].items())))
+    if summary.get("completos"):
+        print(f"ya-completos={summary['completos']}")
     # N10: el tope de la cola nunca descarta en silencio — contador explícito.
     # N13: los descartes que el servidor no confirmó también cuentan y se
     # imprime su motivo.

@@ -7,7 +7,17 @@ import stat
 import time
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from scripts import mail_routine as mr
+
+
+@pytest.fixture(autouse=True)
+def _sin_red_completitud(monkeypatch):
+    """N18c: la consulta de completitud nunca toca red en los tests; por
+    defecto responde 'incompleto' (False) para no cambiar el encolado previo.
+    Un test puede sobrescribir mr._fetch_order_complete con su monkeypatch."""
+    monkeypatch.setattr(mr, "_fetch_order_complete", lambda *a, **k: False)
 
 
 def mail(subject, frm, mid, date, body=None, html=None,
@@ -670,11 +680,13 @@ def _ok_res(msgs):
                          "action": "created"} for m in msgs]}
 
 
-def _fake_run(monkeypatch, tmp_path, raws, extra=(), related=None):
+def _fake_run(monkeypatch, tmp_path, raws, extra=(), related=None, check=None):
     """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados).
 
     related: override de find_related para N18 (búsqueda de correos
-    relacionados). Default [] — ningún test lanza himalaya real."""
+    relacionados). Default [] — ningún test lanza himalaya real.
+    check: override de _fetch_order_complete (N18c): callable
+    (base, store, ref, oid) -> True/False/None. Default False (incompleto)."""
     posted = []
 
     def fake_post(token, msgs):
@@ -689,6 +701,8 @@ def _fake_run(monkeypatch, tmp_path, raws, extra=(), related=None):
     monkeypatch.setattr(mr, "post_batch", fake_post)
     monkeypatch.setattr(mr, "find_related",
                         related if related is not None else lambda *a, **k: [])
+    monkeypatch.setattr(mr, "_fetch_order_complete",
+                        check if check is not None else lambda *a, **k: False)
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
     argv = ["--account", "cuenta-fake", "--state", str(tmp_path / "st.json"),
             "--pending", str(tmp_path / "pending.json")] + list(extra)
@@ -1798,3 +1812,69 @@ def test_search_related_paginacion_con_tope(monkeypatch):
     found = mr._search_related_envelopes("a", "INBOX", "2026-12-01", "COMUN")
     assert calls["n"] == 20            # subject + body × 10 páginas
     assert len(found) == 2000          # todo lo encontrado se devuelve
+
+
+# ------------------------------------------------------------------- N18c
+
+def test_order_has_all_distingue_completo():
+    assert mr._order_has_all({"total": 10.0, "item_count": 2}) is True
+    assert mr._order_has_all({"total": 10.0, "items": [{"name": "x"}]}) is True
+    assert mr._order_has_all({"total": None, "item_count": 2}) is False   # sin importe
+    assert mr._order_has_all({"total": 10.0, "item_count": 0}) is False   # sin artículos
+    assert mr._order_has_all({"total": 10.0}) is False                    # sin items
+
+
+def test_no_encola_pedido_ya_completo(monkeypatch, tmp_path, capsys):
+    # N18c: pedido ya completo → el aviso se postea igual, pero NO encola.
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO},
+                           check=lambda *a, **k: True)
+    assert rc == 0 and len(posted) == 1
+    assert mr.load_pending(tmp_path / "pending.json") == []
+    assert "ya-completos=1" in capsys.readouterr().out
+
+
+def test_encola_pedido_incompleto(monkeypatch, tmp_path):
+    # N18c: pedido incompleto → sí encola (comportamiento previo intacto).
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO},
+                           check=lambda *a, **k: False)
+    assert rc == 0 and len(posted) == 1
+    assert mr.load_pending(tmp_path / "pending.json")[0]["reason"] == "faltan_datos"
+
+
+def test_encola_si_consulta_falla(monkeypatch, tmp_path):
+    # N18c fail-safe: la consulta devuelve None (red caída) → se encola igual.
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO},
+                           check=lambda *a, **k: None)
+    assert rc == 0 and len(posted) == 1
+    assert mr.load_pending(tmp_path / "pending.json")[0]["reason"] == "faltan_datos"
+
+
+def test_resuelve_entrada_pedido_completo_al_inicio(monkeypatch, tmp_path,
+                                                    capsys):
+    # N18c: entrada en cola de un pedido ya completo → sale al empezar el run
+    # contada como 'resueltas' (sin LLM, sin postear).
+    monkeypatch.setattr(mr, "post_batch", lambda t, ms: (_ok_res(ms), None))
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setattr(mr, "_fetch_order_complete", lambda *a, **k: True)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "faltan_datos")
+    rc = mr.main(["--account", "c", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert mr.load_pending(tmp_path / "pending.json") == []
+    assert f"resueltas=1 {m['message_id']}" in capsys.readouterr().out
+
+
+def test_no_resuelve_entrada_pedido_incompleto(monkeypatch, tmp_path, capsys):
+    # N18c: pedido incompleto → la entrada se queda tal cual.
+    monkeypatch.setattr(mr, "post_batch", lambda t, ms: (_ok_res(ms), None))
+    monkeypatch.setattr(mr, "list_ids", lambda a, f, s: [])
+    monkeypatch.setattr(mr, "_fetch_order_complete", lambda *a, **k: False)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "faltan_datos")
+    rc = mr.main(["--account", "c", "--state", str(tmp_path / "st.json"),
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert [e["message_id"] for e in
+            mr.load_pending(tmp_path / "pending.json")] == [m["message_id"]]
+    assert "resueltas" not in capsys.readouterr().out
