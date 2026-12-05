@@ -670,8 +670,11 @@ def _ok_res(msgs):
                          "action": "created"} for m in msgs]}
 
 
-def _fake_run(monkeypatch, tmp_path, raws, extra=()):
-    """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados)."""
+def _fake_run(monkeypatch, tmp_path, raws, extra=(), related=None):
+    """main() con himalaya y HTTP falsos; devuelve (rc, mensajes posteados).
+
+    related: override de find_related para N18 (búsqueda de correos
+    relacionados). Default [] — ningún test lanza himalaya real."""
     posted = []
 
     def fake_post(token, msgs):
@@ -684,6 +687,8 @@ def _fake_run(monkeypatch, tmp_path, raws, extra=()):
     monkeypatch.setattr(mr, "fetch_raw", lambda a, f, e: raws.get(str(e)))
     monkeypatch.setattr(mr, "restore_unseen", lambda a, f, e: True)
     monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setattr(mr, "find_related",
+                        related if related is not None else lambda *a, **k: [])
     monkeypatch.setenv("INGEST_TOKEN", "token-falso")
     argv = ["--account", "cuenta-fake", "--state", str(tmp_path / "st.json"),
             "--pending", str(tmp_path / "pending.json")] + list(extra)
@@ -764,9 +769,11 @@ def test_defer_reason_avisos_vs_confirmaciones():
                             "items": [{"name": "x"}]}) is None
 
 
-def test_aviso_envio_no_encola_se_postea_tal_cual(monkeypatch, tmp_path):
-    # (a) aviso de envío con ref, sin importe y con status → se postea tal
-    # cual; nunca se inventan campos
+def test_aviso_envio_postea_y_encola_faltan_datos(monkeypatch, tmp_path):
+    # N18: aviso de envío con ref, sin importe y con status → se postea tal
+    # cual Y además se encola una entrada 'faltan_datos' para que el LLM
+    # rellene el pedido (N11 lo postea pero no encolaba). Nunca se inventan
+    # campos en el post.
     rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO})
     assert rc == 0
     assert len(posted) == 1
@@ -775,7 +782,11 @@ def test_aviso_envio_no_encola_se_postea_tal_cual(monkeypatch, tmp_path):
     assert posted[0]["order_ref"] == "TM20261201987654"
     assert "total" not in posted[0]
     assert "items" not in posted[0]
-    assert mr.load_pending(tmp_path / "pending.json") == []
+    # N18: la entrada 'faltan_datos' queda en la cola con su ref
+    entries = mr.load_pending(tmp_path / "pending.json")
+    assert len(entries) == 1
+    assert entries[0]["reason"] == "faltan_datos"
+    assert entries[0]["order_ref"] == "TM20261201987654"
 
 
 def test_confirmacion_sin_status_encola(monkeypatch, tmp_path, capsys):
@@ -1607,3 +1618,83 @@ def test_reprocess_dry_run_no_escribe(monkeypatch, tmp_path):
     assert rc == 0 and posted == []          # no se envió nada
     assert not (tmp_path / "pending.json").exists()
     assert not (tmp_path / "st.json").exists()
+
+
+# ------------------------------------------------------------------- N18 faltan_datos
+
+def test_faltan_datos_related_confirmacion_encontrada(monkeypatch, tmp_path):
+    # N18: aviso de envío sin importe → postea Y encola 'faltan_datos' con
+    # 'related' = el correo de confirmación que trae el importe/artículos
+    # (búsqueda de himalaya mockeada).
+    def fake_related(account, folder, since_iso, order_ref, exclude_id=None,
+                     limit=5):
+        assert order_ref == "TM20261201987654"
+        return [{"message_id": "<conf-1@temu.com>",
+                 "subject": "Confirmación de pedido TM20261201987654",
+                 "received_at": "2026-12-01T10:00:00+00:00",
+                 "text": "Pedido TM20261201987654 confirmado.\n"
+                         "Total: 45,90 EUR\nAuriculares x1 | 45,90 EUR\n"}]
+
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO},
+                           related=fake_related)
+    assert rc == 0 and len(posted) == 1
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "faltan_datos"
+    assert e["order_ref"] == "TM20261201987654"
+    assert e["related"][0]["message_id"] == "<conf-1@temu.com>"
+    assert "45,90" in e["related"][0]["text"]
+
+
+def test_faltan_datos_apply_reprocess_true(monkeypatch, tmp_path):
+    # N18: aplicar la propuesta de una entrada 'faltan_datos' postea con
+    # reprocess:true para rellenar el pedido ya creado por el aviso.
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return _ok_res(msgs), None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "faltan_datos")
+    rc = _run_apply(tmp_path, {"message_id": m["message_id"], "total": 45.9,
+                               "items": [{"name": "Auriculares", "quantity": 1,
+                                          "price": 45.9}]})
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["reprocess"] is True
+    assert posted[0]["total"] == 45.9
+    assert posted[0]["items"][0]["name"] == "Auriculares"
+    assert posted[0]["store"] == "temu"       # campos del aviso se conservan
+    assert mr.load_pending(tmp_path / "pending.json") == []
+
+
+def test_faltan_datos_busqueda_falla_sin_related(monkeypatch, tmp_path):
+    # N18: si la búsqueda del buzón revienta, la entrada se encola igual sin
+    # 'related' y el run no revienta (rc=0, el aviso ya se posteó).
+    def boom(*a, **k):
+        raise RuntimeError("himalaya caído")
+
+    rc, posted = _fake_run(monkeypatch, tmp_path, {"1": AVISO_ENVIO},
+                           related=boom)
+    assert rc == 0 and len(posted) == 1
+    e = mr.load_pending(tmp_path / "pending.json")[0]
+    assert e["reason"] == "faltan_datos"
+    assert "related" not in e
+
+
+def test_faltan_datos_sin_duplicados(monkeypatch, tmp_path):
+    # N18: dos avisos distintos (message_id distintos) del mismo pedido →
+    # una sola entrada 'faltan_datos' viva (dedupe por store + order_ref).
+    aviso2 = mail(
+        "Entregado: tu pedido TM20261201987654", "Temu <order-noreply@temu.com>",
+        "<aviso-envio-2@temu.com>", "Fri, 04 Dec 2026 09:00:00 +0100",
+        body="Tu pedido TM20261201987654 ha sido entregado.\n"
+             "Transportista: SEUR\nNúmero de seguimiento: SEU999999999ES\n")
+    rc, posted = _fake_run(monkeypatch, tmp_path,
+                           {"1": AVISO_ENVIO, "2": aviso2})
+    assert rc == 0 and len(posted) == 2
+    entries = mr.load_pending(tmp_path / "pending.json")
+    assert len(entries) == 1
+    assert entries[0]["reason"] == "faltan_datos"
+    assert entries[0]["order_ref"] == "TM20261201987654"

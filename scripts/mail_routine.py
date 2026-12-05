@@ -901,7 +901,7 @@ def _queued_text(raw, subject):
 
 
 def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
-                    cap_stats=None):
+                    cap_stats=None, related=None):
     """Mete o refresca un correo en la cola. Si ya estaba, conserva queued_at
     e intentos (las 6 h corren desde la primera vez).
 
@@ -910,7 +910,11 @@ def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
     si el post OK sale de la cola (cap_stats['posteados']) y si falla también
     se retira pero cuenta como perdida (cap_stats['perdidas']) — nunca se
     descarta en silencio. run() pasa siempre post_fn y cap_stats; sin ellos
-    (uso puro en tests) la más vieja se retira sin contar."""
+    (uso puro en tests) la más vieja se retira sin contar.
+
+    related (N18): para una entrada 'faltan_datos', correos del buzón que sí
+    traen importe/artículos ({message_id, subject, received_at, text}) para que
+    el LLM rellene el pedido. None (default) no añade el campo."""
     ts = datetime.fromtimestamp(now if now is not None else time.time(),
                                 tz=timezone.utc).isoformat()
     for e in entries:
@@ -919,14 +923,19 @@ def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
                      status=msg.get("status"), subject=msg.get("subject"),
                      received_at=msg.get("received_at"),
                      text=text[:PENDING_TEXT_MAX], reason=reason, msg=msg)
+            if related is not None:
+                e["related"] = related
             return entries
-    entries.append({
+    entry = {
         "message_id": msg.get("message_id"), "store": msg.get("store"),
         "order_ref": msg.get("order_ref"), "status": msg.get("status"),
         "subject": msg.get("subject"), "received_at": msg.get("received_at"),
         "text": text[:PENDING_TEXT_MAX], "queued_at": ts, "intentos": 0,
         "reason": reason, "msg": msg,
-    })
+    }
+    if related is not None:
+        entry["related"] = related
+    entries.append(entry)
     # tope PENDING_MAX en el enqueue (N8: load/save ya no podan; N10: el
     # descarte del tope nunca es silencioso)
     while len(entries) > PENDING_MAX:
@@ -949,6 +958,33 @@ def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
                 cap_stats["motivos"].append(
                     f"{old.get('message_id')}: {reason or 'sin motivo'}")
     return entries
+
+
+def _enqueue_faltan_datos(qentries, m, account, folder, since_iso, raw, eid,
+                          token, summary):
+    """N18: el mensaje se va a postear pero le falta importe o artículos (típico
+    de un aviso de envío, que hoy postea con total None y dejaba el pedido
+    incompleto para siempre). Además de postearlo, encola una entrada
+    'faltan_datos' con los correos relacionados del buzón (related) para que el
+    LLM rellene el pedido. El mismo pedido no genera dos entradas vivas a la
+    vez. Si la búsqueda falla, entra sin related (no se pierde nada)."""
+    ref = m.get("order_ref")
+    if not ref:
+        return
+    for e in qentries:
+        if e.get("store") == m.get("store") and e.get("order_ref") == ref:
+            return  # el pedido ya tiene una entrada viva; no duplicar
+    try:
+        related = find_related(account, folder, since_iso, ref, exclude_id=eid)
+    except Exception:
+        related = None  # búsqueda fallida → la entrada entra sin 'related'
+    cap = summary.setdefault("cap", {"posteados": [], "perdidas": [],
+                                     "motivos": []})
+    enqueue_pending(qentries, m, "faltan_datos",
+                    _queued_text(raw, m.get("subject", "")),
+                    post_fn=lambda ms: post_batch(token, ms),
+                    cap_stats=cap, related=related)
+    summary["deferred"]["faltan_datos"] += 1
 
 
 def _valid_total(v):
@@ -1108,6 +1144,12 @@ def _reeval_pass(entries, post_fn):
         if not isinstance(e, dict) or not e.get("message_id"):
             rest.append(e)
             continue
+        if e.get("reason") == "faltan_datos":
+            # N18: el aviso ya se posteó al entrar y la entrada espera a que el
+            # LLM rellene los huecos (--pending-apply con reprocess). No se
+            # re-postea en la reevaluación: sería un post duplicado.
+            rest.append(e)
+            continue
         msg = e.get("msg") or _msg_from_entry(e)
         if defer_reason(msg) is not None:
             rest.append(e)
@@ -1194,6 +1236,121 @@ def fetch_raw(account, folder, eid):
     if p.returncode != 0 or not (50 <= len(p.stdout) <= 30_000_000):
         return None
     return p.stdout
+
+
+# ------------------------------------------- related: huecos del buzón (N18)
+# Un aviso de envío se postea con total None y el pedido queda incompleto para
+# siempre si la confirmación (que sí trae importe/artículos) estaba fuera de la
+# ventana o el parser no la entendió. Para que Doveworker pueda rellenarlo, la
+# entrada 'faltan_datos' guarda los correos relacionados del buzón. Búsqueda y
+# export son de solo lectura: listar no marca leídos y al export devolvemos el
+# flag seen a los que no lo estaban (el export de himalaya marca como leído).
+
+def _search_related_envelopes(account, folder, since_iso, order_ref,
+                              page_size=100):
+    """Envelopes del buzón cuyo asunto o cuerpo contiene order_ref después de
+    since_iso. himalaya envelope list (solo lectura). Subject y body se buscan
+    por separado y se unen por id: el 'or' del query tendría ambigüedad de
+    precedencia frente a 'after'. Nunca lanza: si una búsqueda falla devuelve
+    lo encontrado hasta ese punto."""
+    found, seen_ids = [], set()
+    for field in ("subject", "body"):
+        page = 1
+        while True:
+            p = subprocess.run(
+                ["himalaya", "envelope", "list", "-a", account,
+                 "--folder", folder, "--page-size", str(page_size),
+                 "--page", str(page), "--output", "json",
+                 field, order_ref, "and", "after", since_iso],
+                capture_output=True, text=True, timeout=120)
+            if p.returncode != 0:
+                break
+            try:
+                envs = json.loads(p.stdout)
+            except Exception:
+                break
+            if not isinstance(envs, list) or not envs:
+                break
+            for e in envs:
+                if not isinstance(e, dict):
+                    continue
+                try:
+                    eid = int(e.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                found.append(e)
+            if len(envs) < page_size:
+                break
+            page += 1
+    return found
+
+
+def _related_from_raw(raw):
+    """{message_id, subject, received_at, text} de un correo crudo para la
+    entrada 'related'. None si no se puede parsear o no trae Message-ID."""
+    try:
+        msg = message_from_bytes(raw, policy=policy.default)
+    except Exception:
+        return None
+    mid = str(msg.get("Message-ID", "") or "").strip()
+    if not mid:
+        return None
+    subject = str(msg.get("Subject", "") or "").strip()[:300]
+    body = _body_text(msg)
+    try:
+        received_at = parsedate_to_datetime(str(msg.get("Date", ""))).isoformat()
+    except Exception:
+        received_at = ""
+    return {"message_id": message_id_for(mid), "subject": subject,
+            "received_at": received_at,
+            "text": (subject + "\n" + body)[:PENDING_TEXT_MAX]}
+
+
+def find_related(account, folder, since_iso, order_ref, exclude_id=None,
+                 limit=5):
+    """Correos del buzón relacionados con order_ref (asunto o cuerpo lo
+    contiene) para que el LLM rellene un pedido al que le falta importe o
+    artículos. Solo lectura: exporta y devuelve el flag seen a los que no lo
+    estaban. [{message_id, subject, received_at, text}] máx limit, sin
+    duplicar. Si la búsqueda o un export falla devuelve lo encontrado hasta
+    ese punto (la entrada se encola igualmente, no se pierde nada)."""
+    if not order_ref:
+        return []
+    try:
+        envelopes = _search_related_envelopes(account, folder, since_iso,
+                                              order_ref)
+    except Exception:
+        return []
+    related = []
+    for env in envelopes:
+        if len(related) >= limit:
+            break
+        try:
+            eid = int(env.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if exclude_id is not None and eid == exclude_id:
+            continue
+        was_seen = any(str(f).lower() == "seen"
+                       for f in (env.get("flags") or []))
+        try:
+            raw = fetch_raw(account, folder, eid)
+        except Exception:
+            raw = None
+        if not was_seen:
+            try:
+                restore_unseen(account, folder, eid)
+            except Exception:
+                pass
+        if raw is None:
+            continue
+        rel = _related_from_raw(raw)
+        if rel:
+            related.append(rel)
+    return related
 
 
 def load_state(path):
@@ -1294,6 +1451,15 @@ def run(account, folder, args, state, token, summary, qentries=None):
                 summary["deferred"][reason] += 1
             else:
                 pending.append(m)
+                # N18: se postea tal cual, pero si le falta importe o artículos
+                # (típico de un aviso de envío, que hoy postea con total None)
+                # se encola además una entrada 'faltan_datos' con los correos
+                # relacionados del buzón para que el LLM rellene el pedido.
+                # --dry-run (qentries None) no encola ni lanza búsquedas.
+                if qentries is not None and (m.get("total") is None
+                                             or not m.get("items")):
+                    _enqueue_faltan_datos(qentries, m, account, folder, since,
+                                          raw, eid, token, summary)
         new_max = max(new_max, eid)
         if args.dry_run:
             for m in pending:
@@ -1391,6 +1557,11 @@ def _cmd_pending_apply(prop_path, pending_path, token):
         save_pending(pending_path, entries)
         print(f"posted-sin-campos {mid} ({entry['intentos']} intentos fallidos)")
         return 0
+    if entry.get("reason") == "faltan_datos":
+        # N18: el pedido ya lo creó el post del aviso → reprocess rellena los
+        # huecos del pedido existente (nulos no sobrescriben y la monotonía de
+        # estados las marca el servidor, ya probado en N13/N14b)
+        msg = dict(msg, reprocess=True)
     ok, reason = _post_queue(token, msg, mid)
     if not ok:
         # N13: el servidor no confirmó → la propuesta NO se pierde: se guarda

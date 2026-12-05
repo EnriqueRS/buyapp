@@ -59,8 +59,28 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   seed demo con fechas repartidas en ~2 meses.
 - Tests de histórico/estadísticas (bordes inclusivos, paginación con total,
   `/api/stats` vacío sin 500, cancelado fuera del gasto, entregado en tiempo medio).
+- Huecos de pedido `faltan_datos` (N18): un aviso de envío que se postea sin
+  importe o sin artículos encola además una entrada con motivo nuevo
+  `faltan_datos` en la cola existente (`pending.json`, sin cola nueva),
+  conservando `store`, `order_ref`, `message_id` y `status` para que el LLM la
+  rellene después. La entrada lleva `related` (hasta 5 correos del buzón cuyo
+  asunto o cuerpo contiene el `order_ref`; `{message_id, subject, received_at,
+  text}`) buscados con `himalaya envelope list` en solo lectura (mismas cuenta
+  y ventana que el run; listar no marca leídos y el `message export` necesario
+  para el cuerpo devuelve el flag `seen` con `restore_unseen`). Si la búsqueda
+  falla, la entrada entra igual sin `related` (no se pierde nada). El mismo
+  pedido no genera dos entradas vivas a la vez (dedupe por `store`+`order_ref`).
+  `--dry-run` no encola ni lanza búsquedas.
+- Al aplicar una propuesta de una entrada `faltan_datos` (`--pending-apply`),
+  el post va con `reprocess: true` para rellenar el pedido ya creado por el
+  aviso (nulos no sobrescriben y monotonía de estados: servidor).
 
 ### Changed
+- Avisos de envío (N18): antes se posteaban con `total` ausente y no se
+  encolaban, dejando el pedido incompleto para siempre; ahora, si el mensaje
+  queda sin importe o sin artículos, además de postearse tal cual (sin inventar
+  campos) se encola una entrada `faltan_datos` para que el LLM rellene el hueco
+  con el correo de confirmación del buzón.
 - CONTRACT v2: sección nueva §5 «Qué correo nos interesa» (dominios por tienda,
   contenido transaccional, `order_ref` obligatorio, lista de lo que nunca se
   envía, carpeta de lectura) y §9 «Correo ya procesado» (`message_id` estable,
