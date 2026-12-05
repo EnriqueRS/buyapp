@@ -1698,3 +1698,103 @@ def test_faltan_datos_sin_duplicados(monkeypatch, tmp_path):
     assert len(entries) == 1
     assert entries[0]["reason"] == "faltan_datos"
     assert entries[0]["order_ref"] == "TM20261201987654"
+
+
+# ------------------------------------------------------------------- N18b
+
+def test_timeout_faltan_datos_reprocess_unchanged_sale(monkeypatch, tmp_path,
+                                                       capsys):
+    # N18b: entrada 'faltan_datos' de 7 h → el timeout postea con reprocess:true
+    # y el servidor responde 'unchanged' → sale de la cola limpia (rc=0), no se
+    # atasca en 'skipped: ya procesado' como antes.
+    posted = []
+
+    def fake_post(token, msgs):
+        posted.extend(msgs)
+        return {"results": [{"message_id": msgs[0]["message_id"],
+                             "order_id": 1, "action": "unchanged"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "faltan_datos")
+    entries = mr.load_pending(tmp_path / "pending.json")
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=7)).isoformat()
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--pending-timeout", "--account", "c",
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 0
+    assert len(posted) == 1
+    assert posted[0]["reprocess"] is True
+    assert posted[0]["message_id"] == m["message_id"]
+    assert mr.load_pending(tmp_path / "pending.json") == []
+    assert "timeout: posteados=1" in capsys.readouterr().out
+
+
+def test_timeout_faltan_datos_rejected_se_mantiene_rc1(monkeypatch, tmp_path,
+                                                       capsys):
+    # N18b: si el post con reprocess no confirma (rejected), la entrada se
+    # mantiene con su motivo y rc≠0 (nada en silencio).
+    def fake_post(token, msgs):
+        return {"results": [{"message_id": msgs[0]["message_id"],
+                             "order_id": 1, "action": "rejected",
+                             "reason": "no autorizado"}]}, None
+
+    monkeypatch.setattr(mr, "post_batch", fake_post)
+    monkeypatch.setenv("INGEST_TOKEN", "token-falso")
+    m = _seed_cola(tmp_path, AVISO_ENVIO, "faltan_datos")
+    entries = mr.load_pending(tmp_path / "pending.json")
+    entries[0]["queued_at"] = (datetime.now(timezone.utc)
+                               - timedelta(hours=7)).isoformat()
+    mr.save_pending(tmp_path / "pending.json", entries)
+    rc = mr.main(["--pending-timeout", "--account", "c",
+                  "--pending", str(tmp_path / "pending.json")])
+    assert rc == 1
+    assert "no-aplicadas=1" in capsys.readouterr().out
+    assert [e["message_id"] for e in
+            mr.load_pending(tmp_path / "pending.json")] == [m["message_id"]]
+
+
+def test_cap_faltan_datos_reprocess_no_cuenta_perdida():
+    # N18b: una entrada 'faltan_datos' desbordada por la cap se postea con
+    # reprocess:true y, si el servidor responde 'unchanged', se cuenta como
+    # 'posteados' (no 'perdidas').
+    cap = {"posteados": [], "perdidas": [], "motivos": []}
+    posted = []
+
+    def post_fn(msgs):
+        posted.extend(msgs)
+        return {"results": [{"message_id": msgs[0]["message_id"],
+                             "order_id": 1, "action": "unchanged"}]}, None
+
+    base = time.time()
+    entries = mr.enqueue_pending(
+        [], {"message_id": "<fd@x.es>", "store": "x", "order_ref": "777"},
+        "faltan_datos", "aviso", now=base - 1000)
+    for i in range(mr.PENDING_MAX):
+        entries = mr.enqueue_pending(
+            entries, {"message_id": f"<m{i}@x.es>", "store": "x",
+                      "order_ref": str(i)}, "falta_importe", "",
+            now=base, post_fn=post_fn, cap_stats=cap)
+    assert len(posted) == 1
+    assert posted[0]["message_id"] == "<fd@x.es>"
+    assert posted[0]["reprocess"] is True
+    assert cap["posteados"] == ["<fd@x.es>"]
+    assert cap["perdidas"] == []
+
+
+def test_search_related_paginacion_con_tope(monkeypatch):
+    # N18b: un order_ref común no provoca paginación infinita; se corta en
+    # max_pages por campo y se devuelve todo lo encontrado (sin perder nada).
+    calls = {"n": 0}
+
+    def fake_run(args, **kwargs):
+        calls["n"] += 1
+        start = calls["n"] * 1000    # ids únicos por llamada (sin solape)
+        ids = [{"id": start + i} for i in range(100)]
+        return mr.subprocess.CompletedProcess(args, 0, json.dumps(ids), "")
+
+    monkeypatch.setattr(mr.subprocess, "run", fake_run)
+    found = mr._search_related_envelopes("a", "INBOX", "2026-12-01", "COMUN")
+    assert calls["n"] == 20            # subject + body × 10 páginas
+    assert len(found) == 2000          # todo lo encontrado se devuelve

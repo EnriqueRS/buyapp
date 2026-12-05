@@ -943,7 +943,12 @@ def enqueue_pending(entries, msg, reason, text, now=None, post_fn=None,
         old = entries.pop(0)
         posted_ok, reason = False, None
         if post_fn is not None:
-            res, perr = post_fn([dict(old.get("msg") or _msg_from_entry(old))])
+            msg = old.get("msg") or _msg_from_entry(old)
+            if old.get("reason") == "faltan_datos":
+                # N18b: reprocess evita el 'skipped: ya procesado' y sale con
+                # 'unchanged' → se cuenta como posteado, no como perdida.
+                msg = dict(msg, reprocess=True)
+            res, perr = post_fn([dict(msg)])
             if perr is None:
                 # N13: el descarte del tope solo es 'posteados' si el
                 # servidor confirma el mensaje (created/updated/unchanged)
@@ -1110,7 +1115,13 @@ def _timeout_pass(entries, now, post_fn):
         if age <= PENDING_LLM_TIMEOUT:
             rest.append(e)
             continue
-        _res, perr = post_fn([dict(e.get("msg") or _msg_from_entry(e))])
+        msg = e.get("msg") or _msg_from_entry(e)
+        if e.get("reason") == "faltan_datos":
+            # N18b: el aviso ya se posteó al ingestar; reenviarlo tal cual da
+            # 'skipped: ya procesado' y atasca el timeout en blocked/rc=1. Con
+            # reprocess el servidor devuelve 'unchanged' → ok → sale limpia.
+            msg = dict(msg, reprocess=True)
+        _res, perr = post_fn([dict(msg)])
         if perr:
             if age > PENDING_TTL:
                 lost.append(e["message_id"])
@@ -1247,16 +1258,20 @@ def fetch_raw(account, folder, eid):
 # flag seen a los que no lo estaban (el export de himalaya marca como leído).
 
 def _search_related_envelopes(account, folder, since_iso, order_ref,
-                              page_size=100):
+                              page_size=100, max_pages=10):
     """Envelopes del buzón cuyo asunto o cuerpo contiene order_ref después de
     since_iso. himalaya envelope list (solo lectura). Subject y body se buscan
     por separado y se unen por id: el 'or' del query tendría ambigüedad de
     precedencia frente a 'after'. Nunca lanza: si una búsqueda falla devuelve
-    lo encontrado hasta ese punto."""
+    lo encontrado hasta ese punto.
+
+    Tope de páginas (N18b): un order_ref común (p. ej. un número corto) puede
+    dar miles de resultados; se corta en max_pages páginas por campo y se
+    devuelve todo lo encontrado hasta ahí, sin perder nada."""
     found, seen_ids = [], set()
     for field in ("subject", "body"):
         page = 1
-        while True:
+        while page <= max_pages:
             p = subprocess.run(
                 ["himalaya", "envelope", "list", "-a", account,
                  "--folder", folder, "--page-size", str(page_size),

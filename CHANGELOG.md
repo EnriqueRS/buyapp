@@ -89,6 +89,19 @@ Formato [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
   formato de envío no cambia.
 
 ### Fixed
+- Atasco de timeout/cap con `faltan_datos` (N18b, Security, medio): al repostear
+  la entrada a las 6 h, su `msg` es el aviso cuyo `message_id` ya se posteó al
+  ingestar, así que el servidor respondía `skipped: ya procesado` → la entrada
+  se retenía (blocked) y `main()` daba rc=1 en cada run; con la cola llena la
+  cap la contaba como `perdida` (engañoso: el pedido existe, solo incompleto).
+  Ahora, en timeout y en la cap, una entrada `faltan_datos` se postea con
+  `reprocess: true` → el servidor devuelve `unchanged` → la entrada sale limpia
+  y no se cuenta como `perdida`. Si el post falla, se rechaza o no confirma, la
+  entrada se mantiene con su motivo y rc≠0 (nada en silencio).
+- Búsqueda de relacionados sin tope de paginación (N18b, bajo): un `order_ref`
+  común (p. ej. un número corto) podía paginar sin límite; `_search_related_envelopes`
+  corta en `max_pages` (10) páginas por campo y devuelve todo lo encontrado
+  hasta ahí, sin perder nada.
 - Extracción de referencia de pedido (N17b, extensión de N17, Security, medio):
   el filtro de fechas rechazaba solo la barra; una fecha con guiones
   (`12-05-2026`, `2026-05-12`, `1-2-2026`, `12-05-26`) seguía colándose como
